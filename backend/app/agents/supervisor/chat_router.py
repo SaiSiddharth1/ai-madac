@@ -10,7 +10,7 @@ from typing import Any, Optional
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from app.core.llm_provider import get_llm
+from app.core.llm_provider import extract_llm_text, get_llm
 
 logger = logging.getLogger(__name__)
 
@@ -124,7 +124,7 @@ async def classify_chat_or_dataset(question: str, schema: Optional[dict[str, Any
                 HumanMessage(content=q_clean),
             ]
             resp = await llm.ainvoke(messages)
-            raw = resp.content.strip()
+            raw = extract_llm_text(resp.content)
             if raw.startswith("```"):
                 raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
             parsed = json.loads(raw)
@@ -146,7 +146,7 @@ async def classify_chat_or_dataset(question: str, schema: Optional[dict[str, Any
             HumanMessage(content=f"User Message: {q_clean}"),
         ]
         resp = await llm.ainvoke(messages)
-        raw = resp.content.strip()
+        raw = extract_llm_text(resp.content)
         if raw.startswith("```"):
             raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
         parsed = json.loads(raw)

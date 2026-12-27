@@ -289,3 +289,49 @@ async def list_dataset_queries(
         )
 
     return response_list
+
+
+@router.delete("/{dataset_id}/queries/{query_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_dataset_query(
+    dataset_id: UUID,
+    query_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Delete a single query (and its cascaded report and agent runs)."""
+    result = await db.execute(
+        select(Query).where(
+            Query.id == query_id,
+            Query.dataset_id == dataset_id,
+            Query.user_id == current_user.id,
+        )
+    )
+    query_obj = result.scalar_one_or_none()
+    if not query_obj:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Query not found or access denied",
+        )
+    await db.delete(query_obj)
+    await db.commit()
+    return None
+
+
+@router.delete("/{dataset_id}/queries", status_code=status.HTTP_204_NO_CONTENT)
+async def clear_dataset_queries(
+    dataset_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Delete all queries (chat history) for a specific dataset."""
+    result = await db.execute(
+        select(Query).where(
+            Query.dataset_id == dataset_id,
+            Query.user_id == current_user.id,
+        )
+    )
+    queries = result.scalars().all()
+    for q in queries:
+        await db.delete(q)
+    await db.commit()
+    return None

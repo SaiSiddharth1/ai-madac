@@ -72,9 +72,6 @@ async function apiFetch(
   if (response.status === 401) {
     if (endpoint !== "/api/auth/login" && endpoint !== "/api/auth/register") {
       clearToken();
-      if (typeof window !== "undefined") {
-        window.location.href = "/login";
-      }
       throw new Error("Unauthorized");
     }
   }
@@ -180,6 +177,18 @@ export async function apiQueryDataset(datasetId: string, question: string) {
 
 export async function apiGetDatasetQueries(datasetId: string) {
   return apiFetch(`/api/datasets/${datasetId}/queries`);
+}
+
+export async function apiDeleteQuery(datasetId: string, queryId: string) {
+  return apiFetch(`/api/datasets/${datasetId}/queries/${queryId}`, {
+    method: "DELETE",
+  });
+}
+
+export async function apiClearDatasetQueries(datasetId: string) {
+  return apiFetch(`/api/datasets/${datasetId}/queries`, {
+    method: "DELETE",
+  });
 }
 
 // ---- Machine Learning API ----

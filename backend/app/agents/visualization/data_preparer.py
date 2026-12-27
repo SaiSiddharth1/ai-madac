@@ -211,11 +211,24 @@ class DataPreparer:
 
         # Case A: Cross-Tabulation / Grouped Bar
         if color_col and color_col in work_df.columns and x_col and x_col in work_df.columns and chart_type not in ("line", "multi_line", "multiline", "trend", "scatter", "relationship"):
-            prepared_df = (
-                work_df.groupby([x_col, color_col])
-                .size()
-                .reset_index(name="count")
+            existing_metric = next(
+                (c for c in work_df.columns if c not in (x_col, color_col) and pd.api.types.is_numeric_dtype(work_df[c])),
+                None,
             )
+            if existing_metric:
+                prepared_df = work_df[[x_col, color_col, existing_metric]].rename(columns={existing_metric: "count"}).copy()
+                prepared_df["count"] = pd.to_numeric(prepared_df["count"], errors="coerce").fillna(0)
+                agg_label = f"Value ({existing_metric})"
+            else:
+                prepared_df = (
+                    work_df.groupby([x_col, color_col], dropna=False)
+                    .size()
+                    .reset_index(name="count")
+                )
+                agg_label = "Count"
+            prepared_df[x_col] = prepared_df[x_col].fillna("Missing / Unknown").astype(str)
+            prepared_df[color_col] = prepared_df[color_col].fillna("Missing / Unknown").astype(str)
+
             if sorting.get("direction") == "desc":
                 prepared_df = prepared_df.sort_values(by="count", ascending=False)
             elif sorting.get("direction") == "asc":
@@ -223,25 +236,28 @@ class DataPreparer:
 
             parameters_used.append(f"X-Axis: {x_col}")
             parameters_used.append(f"Group/Split: {color_col}")
-            parameters_used.append("Aggregation: Count")
+            parameters_used.append(f"Aggregation: {agg_label}")
 
             if not prepared_df.empty:
                 top_row = prepared_df.loc[prepared_df["count"].idxmax()]
-                total_investors = prepared_df["count"].sum()
+                total_records = float(prepared_df["count"].sum())
+                pct_val = round(100.0 * float(top_row["count"]) / max(total_records, 1.0), 1)
+                top_cnt = int(top_row["count"]) if float(top_row["count"]).is_integer() else round(float(top_row["count"]), 2)
                 insights.append(
-                    f"Highest segment: {top_row[color_col]} with objective '{top_row[x_col]}' ({top_row['count']} investors, {round(100 * top_row['count'] / max(total_investors, 1), 1)}% of total)."
+                    f"Highest segment: {color_col} '{top_row[color_col]}' for {x_col} '{top_row[x_col]}' ({top_cnt} records, {pct_val}% of total)."
                 )
                 low_row = prepared_df.loc[prepared_df["count"].idxmin()]
                 if low_row[x_col] != top_row[x_col] or low_row[color_col] != top_row[color_col]:
+                    low_cnt = int(low_row["count"]) if float(low_row["count"]).is_integer() else round(float(low_row["count"]), 2)
                     insights.append(
-                        f"Lowest segment: {low_row[color_col]} with objective '{low_row[x_col]}' ({low_row['count']} investors)."
+                        f"Lowest segment: {color_col} '{low_row[color_col]}' for {x_col} '{low_row[x_col]}' ({low_cnt} records)."
                     )
 
             applied_params = {
                 "chart_type": "Grouped Bar",
                 "x_axis": x_col,
                 "split_by": color_col,
-                "aggregation": "Count",
+                "aggregation": agg_label,
                 "filters": [f"{f.get('column') or f.get('field')} {f.get('op') or f.get('operator')} {f.get('value')}" for f in filters],
                 "sorting": sorting.get("direction"),
                 "limit": limit,
@@ -429,8 +445,8 @@ class DataPreparer:
             }
             return prepared_df, applied_params, insights
 
-        # Case E: Line Chart / Multi-Series Line (Numeric or Chronological Sort)
-        if (chart_type in ("line", "trend", "multi_line") or "time" in str(chart_type).lower()) and x_col and x_col in work_df.columns:
+        # Case E: Line / Area Chart / Multi-Series Line (Numeric or Chronological Sort)
+        if (chart_type in ("line", "area", "trend", "multi_line") or "time" in str(chart_type).lower()) and x_col and x_col in work_df.columns:
             other_cols = [c for c in work_df.columns if c not in (x_col, color_col)]
             val_col = y_col if (y_col and y_col in work_df.columns and y_col != x_col and y_col != color_col) else (other_cols[0] if other_cols else x_col)
             
@@ -652,9 +668,13 @@ class DataPreparer:
         # Case G: Categorical Aggregation (Bar, Horizontal Bar, or Pie)
         if x_col and x_col in work_df.columns:
             other_cols = [c for c in work_df.columns if c != x_col]
+            pre_agg_tokens = (
+                "count", "percentage", "total", "average", "avg_",
+                "unique_", "minimum_", "maximum_", "sum_", "median_", "share",
+            )
             is_pre_aggregated = (
                 len(other_cols) >= 1
-                and any("count" in c.lower() or "percentage" in c.lower() or "total" in c.lower() or "average" in c.lower() for c in other_cols)
+                and any(any(tok in c.lower() for tok in pre_agg_tokens) for c in other_cols)
             )
 
             # Check if measure is average on a range category column (e.g. average expected return by avenue)
@@ -763,7 +783,28 @@ class DataPreparer:
                     )
 
             is_horizontal = (chart_type == "horizontal_bar" or (spec.get("chart") or {}).get("orientation") == "horizontal")
-            chart_label = "Horizontal Bar Chart" if is_horizontal else ("Pie chart" if chart_type in ("pie", "donut") else "Bar chart")
+            if chart_type == "heatmap":
+                chart_label = "Heatmap"
+            elif chart_type == "area":
+                chart_label = "Area Chart"
+            elif chart_type == "donut":
+                chart_label = "Donut Chart"
+            elif chart_type == "pie":
+                chart_label = "Pie Chart"
+            elif chart_type in ("kpi", "kpi_card", "card"):
+                chart_label = "KPI Card"
+            elif chart_type == "stacked_column":
+                chart_label = "Stacked Column Chart"
+            elif chart_type == "stacked_bar":
+                chart_label = "Stacked Bar Chart"
+            elif chart_type == "clustered_column":
+                chart_label = "Clustered Column Chart"
+            elif chart_type == "clustered_bar":
+                chart_label = "Clustered Bar Chart"
+            elif is_horizontal:
+                chart_label = "Horizontal Bar Chart"
+            else:
+                chart_label = "Clustered Column Chart"
 
             applied_params = {
                 "chart_type": chart_label,

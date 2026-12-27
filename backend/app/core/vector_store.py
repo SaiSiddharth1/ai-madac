@@ -8,9 +8,7 @@ import logging
 import os
 from typing import Any
 
-from langchain_community.vectorstores import Chroma
 from langchain_core.documents import Document
-from langchain_openai import OpenAIEmbeddings
 
 from app.config import settings
 
@@ -28,18 +26,30 @@ class VectorStoreService:
 
     def _get_embeddings(self):
         if self.embeddings is None:
-            # Fallback to default OpenAI embeddings or fake embeddings if unconfigured
+            provider = (settings.EMBEDDING_PROVIDER or "").lower()
             try:
-                self.embeddings = OpenAIEmbeddings(api_key=settings.OPENAI_API_KEY)
+                if provider in ("google", "gemini") and settings.GOOGLE_API_KEY:
+                    from langchain_google_genai import GoogleGenerativeAIEmbeddings
+                    self.embeddings = GoogleGenerativeAIEmbeddings(
+                        model=settings.EMBEDDING_MODEL or "models/text-embedding-004",
+                        google_api_key=settings.GOOGLE_API_KEY,
+                    )
+                elif settings.OPENAI_API_KEY and not settings.OPENAI_API_KEY.startswith("sk-your"):
+                    from langchain_openai import OpenAIEmbeddings
+                    self.embeddings = OpenAIEmbeddings(api_key=settings.OPENAI_API_KEY)
+                else:
+                    from langchain_community.embeddings import FakeEmbeddings
+                    self.embeddings = FakeEmbeddings(size=768)
             except Exception:
                 from langchain_community.embeddings import FakeEmbeddings
-                self.embeddings = FakeEmbeddings(size=1536)
+                self.embeddings = FakeEmbeddings(size=768)
         return self.embeddings
 
-    def get_vector_store(self, collection_name: str = "dataset_knowledge") -> Chroma:
+    def get_vector_store(self, collection_name: str = "dataset_knowledge"):
         """
         Get or initialize ChromaDB vector store instance.
         """
+        from langchain_community.vectorstores import Chroma
         persist_directory = os.path.join(settings.DATA_DIR, "chroma_db")
         os.makedirs(persist_directory, exist_ok=True)
 

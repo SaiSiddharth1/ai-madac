@@ -134,6 +134,14 @@ export default function LoginPage() {
             Create one
           </Link>
         </p>
+        <p style={{ textAlign: "center", marginTop: "12px" }}>
+          <Link
+            href="/dashboard"
+            style={{ color: "var(--text-secondary)", textDecoration: "none", fontSize: "0.85rem", fontWeight: 500 }}
+          >
+            Continue to Dashboard without signing in →
+          </Link>
+        </p>
       </div>
 
       <style jsx>{`

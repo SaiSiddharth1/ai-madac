@@ -108,11 +108,42 @@ class SupervisorAgent:
         contract_dict = contract.model_dump()
         intent = contract.intent
 
-        # Check if user explicitly asked for a visualization
-        asks_visual = bool(re.search(r"\b(?:visually|visualize|chart|plot|graph|pie|bar|histogram|scatter|line)\b", question.lower()))
+        q_lower = question.lower()
+        # Check if user explicitly asked for a visualization (all 13 chart types)
+        asks_visual = bool(re.search(
+            r"\b(?:visually|visualize|visualise|chart|plot|graph|pie|donut|doughnut|bar|column\s+(?:chart|graph)|clustered|stacked|histogram|scatter|box\s*plot|boxplot|heatmap|heat\s+map|area\s+(?:chart|graph|plot)|line\s+(?:chart|graph|plot))\b",
+            q_lower,
+        ))
+        # Non-visual questions: answer cleanly with KPI, table, or text — never force a chart
+        is_non_visual_request = bool(re.search(
+            r"\b(?:how many (?:rows|columns|records)|number of (?:rows|columns|records)|column names?|list (?:the )?columns|missing values?|null values?|basic stat(?:istic)?s?|summary stat(?:istic)?s?|descriptive stat(?:istic)?s?|first\s+\d+\s+(?:rows|records)|top\s+\d+\s+(?:rows|records)|preview|sample rows?|unique values?)\b",
+            q_lower,
+        ))
+        # Check if user asks for a category breakdown / comparison that naturally benefits from a chart
+        asks_breakdown_visual = bool(re.search(
+            r"\b(?:by|per|across|compare|comparison|versus|vs\.?|distribution|breakdown|trend over|over time)\b|\b(?:delivered and cancelled|cancelled and delivered|male and female|female and male)\b",
+            q_lower,
+        ))
         if asks_visual:
             contract.requested_visualization = True
             contract.should_visualize = True
+        elif asks_breakdown_visual and not is_non_visual_request:
+            contract.should_visualize = True
+        elif is_non_visual_request or (contract.answer_type == "SCALAR" and not contract.group_by):
+            contract.requested_visualization = False
+            contract.should_visualize = False
+        contract_dict = contract.model_dump()
+
+        # Metadata / profiling questions are ALWAYS related to the active dataset
+        is_profiling_query = bool(re.search(
+            r"\b(?:unique values?|distinct values?|categorical columns?|missing values?|null values?|basic stat(?:istic)?s?|summary stat(?:istic)?s?|descriptive stat(?:istic)?s?|column names?|list (?:the )?columns|how many (?:rows|columns|records)|summary of (?:this |the )?dataset)\b",
+            q_lower,
+        ))
+        if is_profiling_query:
+            contract.is_related_to_dataset = True
+            if intent == "UNRELATED":
+                intent = "SUMMARY"
+                contract.intent = "SUMMARY"
 
         # Determine routing plan based on Query Contract
         if not contract.is_related_to_dataset or intent == "UNRELATED":

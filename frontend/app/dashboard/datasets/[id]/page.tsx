@@ -1,9 +1,10 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { useParams } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
-import { apiDownloadCleanedDataset, apiGetDataset, apiGetDatasetProfile } from "@/lib/api";
+import { MessageSquareText, Trash2, Loader2 } from "lucide-react";
+import { apiDeleteDataset, apiDownloadCleanedDataset, apiGetDataset, apiGetDatasetProfile } from "@/lib/api";
 import ProfileSummary from "@/components/ProfileSummary";
 import type { Dataset, DatasetProfile } from "@/types";
 
@@ -11,10 +12,12 @@ export default function DatasetDetailPage() {
 
 
   const params = useParams();
+  const router = useRouter();
   const datasetId = params.id as string;
   const [dataset, setDataset] = useState<Dataset | null>(null);
   const [profile, setProfile] = useState<DatasetProfile | null>(null);
   const [loading, setLoading] = useState(true);
+  const [deleting, setDeleting] = useState(false);
   const [downloadError, setDownloadError] = useState("");
 
   useEffect(() => {
@@ -59,10 +62,22 @@ export default function DatasetDetailPage() {
     }
   };
 
+  const handleDeleteDataset = async () => {
+    if (!confirm(`Delete dataset "${dataset.name}" and all its chat history? This cannot be undone.`)) return;
+    try {
+      setDeleting(true);
+      await apiDeleteDataset(datasetId);
+      router.push("/dashboard/datasets");
+    } catch (err: any) {
+      alert(err.message || "Could not delete dataset.");
+      setDeleting(false);
+    }
+  };
+
   return (
     <div className="animate-fade-in">
       {/* Header */}
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: "32px" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "12px", flexWrap: "wrap", marginBottom: "32px" }}>
         <div>
           <h1 style={{ fontSize: "1.5rem", fontWeight: 800, marginBottom: "4px" }}>
             {dataset.name}
@@ -71,13 +86,26 @@ export default function DatasetDetailPage() {
             {dataset.file_name} • {dataset.file_type.toUpperCase()} • Uploaded {new Date(dataset.created_at).toLocaleDateString()}
           </p>
         </div>
-        <Link
-          href={`/dashboard/datasets/${datasetId}/chat`}
-          className="btn-primary"
-          style={{ textDecoration: "none", fontSize: "0.85rem" }}
-        >
-          💬 Ask Questions
-        </Link>
+        <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+          <Link
+            href={`/dashboard/datasets/${datasetId}/chat`}
+            className="btn-primary"
+            style={{ textDecoration: "none", fontSize: "0.85rem" }}
+          >
+            <MessageSquareText className="w-4 h-4" aria-hidden="true" />
+            Ask Questions
+          </Link>
+          <button
+            type="button"
+            onClick={handleDeleteDataset}
+            disabled={deleting}
+            aria-label={`Delete dataset ${dataset.name}`}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20 disabled:opacity-50 text-sm font-semibold transition-colors cursor-pointer"
+          >
+            {deleting ? <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" /> : <Trash2 className="w-4 h-4" aria-hidden="true" />}
+            Delete
+          </button>
+        </div>
       </div>
 
       {cleaning && (

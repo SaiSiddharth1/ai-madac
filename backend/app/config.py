@@ -41,6 +41,7 @@ class Settings(BaseSettings):
     UPLOAD_DIR: str = "./uploads"
     CHARTS_DIR: str = "./charts"
     MODELS_DIR: str = "./models"
+    DATA_DIR: str = "./data"
 
     # --- Observability ---
     LANGSMITH_API_KEY: Optional[str] = None

@@ -423,26 +423,40 @@ def extract_query_contract(
             if col in available_cols and col not in matched_cols:
                 matched_cols.append(col)
 
-    # Detect explicit chart requests
+    # Detect explicit chart requests (all 13 supported types)
     explicit_chart = None
     if re.search(r"\bmulti[-_\s]line\b", q):
         explicit_chart = "multi_line"
-    elif re.search(r"\bpie\b|\bdonut\b", q):
+    elif re.search(r"\bclustered\s+column\b|\bgrouped\s+column\b", q):
+        explicit_chart = "clustered_column"
+    elif re.search(r"\bclustered\s+bar\b|\bgrouped\s+bar\b", q):
+        explicit_chart = "clustered_bar"
+    elif re.search(r"\bstacked\s+column\b", q):
+        explicit_chart = "stacked_column"
+    elif re.search(r"\bstacked\s+bar\b", q):
+        explicit_chart = "stacked_bar"
+    elif re.search(r"\bdonut\b|\bdoughnut\b", q):
+        explicit_chart = "donut"
+    elif re.search(r"\bpie\b", q):
         explicit_chart = "pie"
-    elif re.search(r"\b(?:bar chart|bar graph|horizontal bar|grouped bar|stacked bar)\b", q) or re.search(r"\bbar\b", q):
-        explicit_chart = "bar"
+    elif re.search(r"\b(?:bar chart|bar graph|horizontal bar)\b", q) or re.search(r"\bbar\b", q):
+        explicit_chart = "clustered_bar"
+    elif re.search(r"\bcolumn chart\b|\bcolumn graph\b|\bcolumn\b", q):
+        explicit_chart = "clustered_column"
     elif re.search(r"\bhistogram\b", q):
         explicit_chart = "histogram"
     elif re.search(r"\bscatter\s*(?:plot|chart|graph)?\b", q):
         explicit_chart = "scatter"
-    elif re.search(r"\bbox plot\b|\bboxplot\b", q):
+    elif re.search(r"\bbox\s*plot\b|\bboxplot\b", q):
         explicit_chart = "box"
-    elif re.search(r"\bheatmap\b", q):
+    elif re.search(r"\bheatmap\b|\bheat\s+map\b|\bcorrelation\s+matrix\b", q):
         explicit_chart = "heatmap"
-    elif re.search(r"\bline chart\b|\bline graph\b|\bline\b", q):
-        explicit_chart = "line"
-    elif re.search(r"\barea chart\b|\barea\b", q):
+    elif re.search(r"\barea\s*(?:chart|graph|plot)?\b", q):
         explicit_chart = "area"
+    elif re.search(r"\bline\s*(?:chart|graph|plot)?\b", q):
+        explicit_chart = "line"
+    elif re.search(r"\bkpi(?:\s*card)?\b|\bmetric\s*card\b|\bscorecard\b", q):
+        explicit_chart = "kpi_card"
 
     # Identify numerical columns and data types
     numeric_matched = []

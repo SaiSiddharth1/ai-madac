@@ -235,6 +235,81 @@ def infer_and_convert_column_types(df: pd.DataFrame, detected_delimiter: str = "
     return df, converted_columns
 
 
+def _pivot_vertical_records_if_needed(df: pd.DataFrame) -> tuple[pd.DataFrame, bool]:
+    """
+    Detect vertical key-value record sheets (exactly 2 columns where field names
+    repeat vertically for each record, e.g. Order ID / Order Date / Customer / City...)
+    and pivot them into a standard wide tabular DataFrame BEFORE deduplication.
+    """
+    if df.shape[1] != 2 or len(df) < 12:
+        return df, False
+
+    col0, col1 = str(df.columns[0]).strip(), str(df.columns[1]).strip()
+    keys_series = df.iloc[:, 0].astype("string").str.strip()
+    valid_keys = keys_series.dropna()
+    if valid_keys.empty:
+        return df, False
+
+    n_unique = int(valid_keys.nunique())
+    if not (3 <= n_unique <= 40):
+        return df, False
+
+    # Require high repetition across keys (each field repeats >= 3 times on average)
+    if len(valid_keys) / n_unique < 3.0:
+        return df, False
+
+    # Normalize key matcher to recognize header anchor like 'Order_ID' == 'Order ID'
+    norm = lambda s: re.sub(r"[\s_]+", " ", str(s).strip()).lower()
+    col0_norm = norm(col0)
+    unique_norms = {norm(k) for k in valid_keys.unique()}
+
+    anchor_norm = None
+    header_is_first_field = False
+    if col0_norm in unique_norms:
+        anchor_norm = col0_norm
+        header_is_first_field = True
+    else:
+        first_norm = norm(valid_keys.iloc[0])
+        # If first key repeats roughly as often as the most common key, treat as record boundary
+        key_counts = valid_keys.map(norm).value_counts()
+        if first_norm in key_counts and key_counts[first_norm] >= 3:
+            anchor_norm = first_norm
+
+    if not anchor_norm:
+        return df, False
+
+    records: list[dict[str, Any]] = []
+    current: dict[str, Any] = {}
+    if header_is_first_field and col1:
+        current[col0] = col1
+
+    for _, row in df.iterrows():
+        raw_k = row.iloc[0]
+        if pd.isna(raw_k):
+            continue
+        k = re.sub(r"\s+", " ", str(raw_k).strip())
+        v = row.iloc[1]
+        if norm(k) == anchor_norm:
+            if current:
+                records.append(current)
+            anchor_key = col0 if header_is_first_field else k
+            current = {anchor_key: v}
+        else:
+            current[k] = v
+    if current:
+        records.append(current)
+
+    if len(records) < 3:
+        return df, False
+
+    wide_df = pd.DataFrame(records)
+    logger.info(
+        "Auto-pivoted vertical key-value sheet (%d rows x 2 cols) into %d records x %d cols: %s",
+        len(df), len(wide_df), len(wide_df.columns), list(wide_df.columns),
+    )
+    return wide_df, True
+
+
 def load_dataset(
     content: bytes | None = None,
     file_path: str | Path | None = None,
@@ -359,6 +434,11 @@ def load_dataset(
     original_rows = len(df)
     df = df.dropna(how="all")
     blank_rows_dropped = original_rows - len(df)
+
+    # Auto-pivot vertical key-value record sheets (e.g. Order ID / Customer / City...) BEFORE dedup
+    df, was_pivoted = _pivot_vertical_records_if_needed(df)
+    if was_pivoted:
+        df.columns = [re.sub(r"\s+", " ", str(col).strip()) for col in df.columns]
 
     # Infer and convert column data types
     df, converted_cols = infer_and_convert_column_types(df, detected_delimiter=detected_delimiter or ",")

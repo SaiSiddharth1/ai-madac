@@ -166,9 +166,9 @@ class ReportAgent:
             context_parts.append(f"Data Analyst Statistical Analysis: {json.dumps(analysis_result, default=str)}")
 
         if sql_result:
-            sample_rows = sql_result.get("rows", [])[:10]
+            sample_rows = sql_result.get("rows", [])[:25]
             context_parts.append(f"SQL Query Executed: {sql_result.get('query')}")
-            context_parts.append(f"Data Retrieved ({sql_result.get('row_count')} total rows): {json.dumps(sample_rows, default=str)}")
+            context_parts.append(f"Data Retrieved ({sql_result.get('row_count')} total rows, showing {len(sample_rows)}): {json.dumps(sample_rows, default=str)}")
 
         if ml_result:
             context_parts.append(f"ML Model Results: {json.dumps(ml_result, default=str)}")
@@ -220,10 +220,14 @@ class ReportAgent:
         explanation_data: Optional[dict[str, Any]] = None
         kpi_data: Optional[dict[str, Any]] = None
 
+        result_cols = (sql_result or {}).get("columns", [])
+        result_rows = (sql_result or {}).get("rows", [])
         is_scalar = (
-            (sql_result and sql_result.get("response_type") == "SCALAR")
-            or structured_intent.get("answer_type") == "SCALAR"
-            or (sql_result and len(sql_result.get("rows", [])) == 1 and len(sql_result.get("columns", [])) == 1)
+            sql_result is not None
+            and (
+                (len(result_rows) == 1 and len(result_cols) == 1)
+                or (sql_result.get("response_type") == "SCALAR" and len(result_cols) <= 1)
+            )
         )
 
         # Handle DETERMINISTIC CALCULATION results
@@ -284,35 +288,104 @@ class ReportAgent:
             scalar_val = sql_result.get("formatted_value") or str(sql_result.get("scalar_value") if sql_result.get("scalar_value") is not None else sql_result["rows"][0].get(sql_result["columns"][0]))
             raw_val = sql_result.get("scalar_value") if sql_result.get("scalar_value") is not None else sql_result["rows"][0].get(sql_result["columns"][0])
 
+            executed_sql_upper = str(sql_result.get("query") or "").upper()
+            effective_agg = structured_intent.get("aggregation")
+            if not effective_agg:
+                if "COUNT(DISTINCT" in executed_sql_upper:
+                    effective_agg = "COUNT_DISTINCT"
+                elif "COUNT(" in executed_sql_upper:
+                    effective_agg = "COUNT"
+                elif "AVG(" in executed_sql_upper:
+                    effective_agg = "AVG"
+                elif "MIN(" in executed_sql_upper:
+                    effective_agg = "MIN"
+                elif "MAX(" in executed_sql_upper:
+                    effective_agg = "MAX"
+                else:
+                    effective_agg = "SUM"
+
+            effective_measure = structured_intent.get("measure") or metric_name
             answer = f"The {metric_name.lower()} is {scalar_val}."
             insights = [
-                f"Calculated from verified dataset records using {structured_intent.get('aggregation', 'SUM')} of {structured_intent.get('measure', metric_name)}.",
+                f"Calculated from verified dataset records using {effective_agg}"
+                + ("" if effective_agg == "COUNT" else f" of {effective_measure}")
+                + ".",
                 "No categorical grouping was applied, representing the global total.",
             ]
+            # Ask Gemini to phrase a clear, natural, directly suitable answer using the verified number
+            try:
+                response = self.llm.invoke([
+                    SystemMessage(content=REPORT_PROMPT),
+                    HumanMessage(
+                        content=(
+                            f"User Question: '{question}'\n\n"
+                            f"Verified Scalar Result: {metric_name} = {scalar_val}\n"
+                            f"Executed SQL: {sql_result.get('query')}\n"
+                            f"Dataset Columns: {context_str}\n\n"
+                            "Write a direct, natural answer that strictly preserves the exact value."
+                        )
+                    ),
+                ])
+                raw_content = response.content
+                if isinstance(raw_content, list):
+                    content = "".join(str(p.get("text", p) if isinstance(p, dict) else p) for p in raw_content).strip()
+                else:
+                    content = str(raw_content).strip()
+                if content.startswith("```"):
+                    content = content.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+                parsed = json.loads(content)
+                if parsed.get("answer"):
+                    answer = str(parsed["answer"])
+                if isinstance(parsed.get("insights"), list) and parsed["insights"]:
+                    insights = [str(x) for x in parsed["insights"]]
+            except Exception as e:
+                logger.warning(f"Gemini scalar synthesis fallback used: {e}")
+
             kpi_data = {
                 "label": metric_name,
                 "value": scalar_val,
                 "raw_value": raw_val,
             }
             explanation_data = {
-                "what_this_shows": f"Global {metric_name.lower()} across the entire dataset.",
+                "what_this_shows": answer,
                 "parameters_used": [
-                    f"Measure: {structured_intent.get('measure') or metric_name}",
-                    f"Aggregation: {structured_intent.get('aggregation') or 'SUM'}",
+                    f"Measure: {'All rows' if effective_agg == 'COUNT' else effective_measure}",
+                    f"Aggregation: {effective_agg}",
                     "Grouping: None (Single Scalar Total)",
                 ],
                 "key_insights": insights,
             }
         elif sql_result and structured_intent.get("operation") in {"AGGREGATE", "FREQUENCY", "PERCENTAGE"}:
-            answer, insights = self._deterministic_fallback_report(
+            fallback_answer, fallback_insights = self._deterministic_fallback_report(
                 question, analysis_result, sql_result, structured_intent
             )
+            answer, insights = fallback_answer, fallback_insights
+            try:
+                response = self.llm.invoke([
+                    SystemMessage(content=REPORT_PROMPT),
+                    HumanMessage(content=f"User Question: '{question}'\n\nAgent Analysis & Data Findings:\n{context_str}"),
+                ])
+                raw_content = response.content
+                if isinstance(raw_content, list):
+                    content = "".join(str(p.get("text", p) if isinstance(p, dict) else p) for p in raw_content).strip()
+                else:
+                    content = str(raw_content).strip()
+                if content.startswith("```"):
+                    content = content.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+                parsed = json.loads(content)
+                if parsed.get("answer"):
+                    answer = str(parsed["answer"])
+                if isinstance(parsed.get("insights"), list) and parsed["insights"]:
+                    insights = [str(x) for x in parsed["insights"]]
+            except Exception as e:
+                logger.warning(f"Gemini grouped synthesis fallback used: {e}")
+
+            sql_cols = [str(c) for c in (sql_result.get("columns") or [])]
             explanation_data = {
-                "what_this_shows": f"Breakdown of {structured_intent.get('measure', 'records')} by {', '.join(structured_intent.get('group_by', ['category']))}.",
+                "what_this_shows": answer,
                 "parameters_used": [
-                    f"Measure: {structured_intent.get('measure', 'records')}",
-                    f"Aggregation: {structured_intent.get('aggregation') or 'COUNT'}",
-                    f"Grouping: {', '.join(structured_intent.get('group_by', []))}",
+                    f"Attributes: {', '.join(sql_cols[:8])}" if sql_cols else f"Measure: {structured_intent.get('measure', 'records')}",
+                    f"Rows Returned: {sql_result.get('row_count', len(sql_result.get('rows', [])))}",
                 ],
                 "key_insights": insights,
             }
@@ -364,20 +437,36 @@ class ReportAgent:
 
         if explanation_data is None:
             explanation_data = {
-                "what_this_shows": "Analysis findings derived from verified dataset records.",
+                "what_this_shows": answer or "Analysis findings derived from verified dataset records.",
                 "parameters_used": [],
                 "key_insights": insights,
             }
 
-        if viz_result and viz_result.get("parameters") and isinstance(explanation_data, dict):
-            if not explanation_data.get("parameters_used"):
-                params = viz_result["parameters"]
-                if isinstance(params, dict):
-                    p_list = [f"{pk.replace('_', ' ').title()}: {pv}" for pk, pv in params.items() if pv is not None]
-                    if p_list:
-                        explanation_data["parameters_used"] = p_list
+        # Always attach supporting attributes/parameters so every answer is transparent & verifiable
+        if isinstance(explanation_data, dict):
+            existing_params = list(explanation_data.get("parameters_used") or [])
+            if not existing_params:
+                if viz_result and isinstance(viz_result.get("parameters"), dict):
+                    existing_params = [
+                        f"{pk.replace('_', ' ').title()}: {pv}"
+                        for pk, pv in viz_result["parameters"].items()
+                        if pv is not None
+                    ]
+                else:
+                    cols_used = (sql_result or {}).get("columns") or []
+                    if structured_intent.get("operation"):
+                        existing_params.append(f"Intent: {structured_intent['operation']}")
+                    if cols_used:
+                        existing_params.append(f"Attributes: {', '.join(str(c) for c in cols_used[:8])}")
+                    if structured_intent.get("aggregation"):
+                        existing_params.append(f"Aggregation: {structured_intent['aggregation']}")
+                    if structured_intent.get("group_by"):
+                        existing_params.append(f"Grouped By: {', '.join(str(g) for g in structured_intent['group_by'])}")
+                    if (sql_result or {}).get("row_count") is not None:
+                        existing_params.append(f"Rows Returned: {sql_result['row_count']}")
+            explanation_data["parameters_used"] = existing_params
 
-        has_chart = bool(chart_paths and len(chart_paths) > 0 and viz_result and viz_result.get("visualization_available", True))
+        has_chart = bool(chart_paths and len(chart_paths) > 0 and viz_result and viz_result.get("visualization_available", False))
 
         # Explicit Section 36 Visualization Metadata
         viz_meta = None

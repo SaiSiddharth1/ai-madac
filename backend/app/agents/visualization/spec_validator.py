@@ -63,6 +63,15 @@ class SpecValidator:
                 chart_obj["type"] = "horizontal_bar"
                 chart_obj["mode"] = "stacked"
                 chart_obj["orientation"] = "horizontal"
+            elif v_lower in ("donut", "doughnut"):
+                chart_obj["type"] = "donut"
+                chart_obj["mode"] = "donut"
+            elif v_lower in ("area", "area_chart"):
+                chart_obj["type"] = "area"
+            elif v_lower in ("kpi", "kpi_card", "card"):
+                chart_obj["type"] = "kpi_card"
+            elif v_lower in ("box", "box_plot"):
+                chart_obj["type"] = "box"
             elif v_lower in ("multi_line", "multiline"):
                 chart_obj["type"] = "line"
                 chart_obj["mode"] = "lines+markers"

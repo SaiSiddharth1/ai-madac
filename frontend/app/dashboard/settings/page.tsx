@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import { getUser } from "@/lib/api";
 
 export default function SettingsPage() {
@@ -19,7 +20,7 @@ export default function SettingsPage() {
 
       <div className="glass-card" style={{ padding: "24px", maxWidth: "500px" }}>
         <h2 style={{ fontSize: "1.1rem", fontWeight: 700, marginBottom: "16px" }}>Account</h2>
-        {user && (
+        {user ? (
           <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
             <div>
               <div style={{ fontSize: "0.8rem", color: "var(--text-muted)", marginBottom: "4px" }}>Name</div>
@@ -33,6 +34,15 @@ export default function SettingsPage() {
               <div style={{ fontSize: "0.8rem", color: "var(--text-muted)", marginBottom: "4px" }}>Account Created</div>
               <div style={{ fontWeight: 500 }}>{new Date(user.created_at).toLocaleDateString()}</div>
             </div>
+          </div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+            <div style={{ color: "var(--text-secondary)", fontSize: "0.9rem" }}>
+              Browsing as <strong>Guest</strong>. Signing in is optional right now.
+            </div>
+            <Link href="/login" className="btn-primary" style={{ textDecoration: "none", width: "fit-content", fontSize: "0.85rem", padding: "8px 16px" }}>
+              Sign In
+            </Link>
           </div>
         )}
       </div>

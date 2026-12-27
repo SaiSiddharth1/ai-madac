@@ -96,7 +96,7 @@ class PlotlyRenderer:
         if color_col and color_col.lower() in col_map:
             color_col = col_map[color_col.lower()]
 
-        # 1. Clustered Multi-Measure Bar Chart (e.g. Sales and Profit side by side)
+        # 1. Clustered / Stacked Multi-Measure Bar/Column Chart (e.g. Sales and Profit)
         is_multi_measure = isinstance(y_col, list) and len(y_col) >= 2
         if is_multi_measure and x_col and x_col in cols:
             measure_cols = []
@@ -109,50 +109,85 @@ class PlotlyRenderer:
                         measure_cols.append(alias)
             fig = go.Figure()
             x_1d = ensure_1d(df[x_col], str(x_col))
+            is_h = orientation == "horizontal" or chart_type in ("clustered_bar", "stacked_bar", "horizontal_bar")
+            bm = "stack" if (mode == "stacked" or "stacked" in str(chart_type).lower()) else "group"
             for idx, m in enumerate(measure_cols):
                 y_1d = ensure_1d(df[m], str(m))
                 fig.add_trace(go.Bar(
                     name=m.replace("_", " ").title(),
-                    x=x_1d,
-                    y=y_1d,
+                    x=y_1d if is_h else x_1d,
+                    y=x_1d if is_h else y_1d,
+                    orientation="h" if is_h else "v",
                     marker_color=POWER_BI_PALETTE[idx % len(POWER_BI_PALETTE)],
                 ))
             fig.update_layout(
-                barmode="group",
+                barmode=bm,
                 title=title,
-                xaxis_title=x_col.replace("_", " ").title(),
-                yaxis_title="Values",
+                xaxis_title="Values" if is_h else x_col.replace("_", " ").title(),
+                yaxis_title=x_col.replace("_", " ").title() if is_h else "Values",
                 legend_title_text="Measures",
             )
+            if is_h:
+                fig.update_layout(yaxis=dict(autorange="reversed"))
 
-        # 2. Grouped / Stacked Bar Chart with explicit categorical color column
-        elif color_col and color_col in cols and x_col and x_col in cols and len(cols) >= 3 and chart_type not in ("line", "trend", "multi_line", "scatter", "relationship"):
+        # 2. Grouped / Stacked Bar or Column Chart with explicit categorical color column
+        elif (
+            color_col
+            and color_col in cols
+            and x_col
+            and x_col in cols
+            and len(cols) >= 3
+            and chart_type in ("bar", "horizontal_bar", "grouped_bar", "clustered_column", "clustered_bar", "stacked_column", "stacked_bar")
+        ):
             val_col = next((c for c in cols if c not in (x_col, color_col)), "count")
-            barmode = "stack" if mode == "stacked" else "group"
+            is_h = orientation == "horizontal" or chart_type in ("clustered_bar", "stacked_bar", "horizontal_bar")
+            barmode = "stack" if (mode == "stacked" or "stacked" in str(chart_type).lower()) else "group"
             clean_grouped_df = pd.DataFrame({
                 x_col: ensure_1d(df[x_col], str(x_col)),
                 val_col: ensure_1d(df[val_col], str(val_col)),
                 color_col: ensure_1d(df[color_col], str(color_col)),
             })
-            fig = px.bar(
-                clean_grouped_df,
-                x=x_col,
-                y=val_col,
-                color=color_col,
-                barmode=barmode,
-                color_discrete_map=STABLE_CATEGORY_COLORS,
-                color_discrete_sequence=POWER_BI_PALETTE,
-                title=title,
-            )
-            fig.update_layout(
-                xaxis_title=x_col.replace("_", " ").title(),
-                yaxis_title=val_col.replace("_", " ").title(),
-                legend_title_text=color_col.replace("_", " ").title(),
-            )
+            if is_h:
+                fig = px.bar(
+                    clean_grouped_df,
+                    x=val_col,
+                    y=x_col,
+                    color=color_col,
+                    orientation="h",
+                    barmode=barmode,
+                    color_discrete_map=STABLE_CATEGORY_COLORS,
+                    color_discrete_sequence=POWER_BI_PALETTE,
+                    title=title,
+                )
+                fig.update_layout(
+                    xaxis_title=val_col.replace("_", " ").title(),
+                    yaxis_title=x_col.replace("_", " ").title(),
+                    yaxis=dict(autorange="reversed"),
+                    legend_title_text=color_col.replace("_", " ").title(),
+                )
+            else:
+                fig = px.bar(
+                    clean_grouped_df,
+                    x=x_col,
+                    y=val_col,
+                    color=color_col,
+                    barmode=barmode,
+                    color_discrete_map=STABLE_CATEGORY_COLORS,
+                    color_discrete_sequence=POWER_BI_PALETTE,
+                    title=title,
+                )
+                fig.update_layout(
+                    xaxis_title=x_col.replace("_", " ").title(),
+                    yaxis_title=val_col.replace("_", " ").title(),
+                    legend_title_text=color_col.replace("_", " ").title(),
+                )
 
         # 3. Histogram / Distribution (Raw observations)
         elif chart_type in ("histogram", "distribution") and (x_col in cols or len(cols) >= 1):
-            target_x = x_col if x_col in cols else cols[0]
+            target_x = x_col if (x_col in cols and pd.api.types.is_numeric_dtype(df[x_col])) else (
+                y_col if (isinstance(y_col, str) and y_col in cols and pd.api.types.is_numeric_dtype(df[y_col]))
+                else next((c for c in cols if pd.api.types.is_numeric_dtype(df[c])), cols[0])
+            )
             x_1d = ensure_1d(df[target_x], str(target_x)).dropna()
             clean_hist_df = pd.DataFrame({target_x: x_1d})
 
@@ -337,6 +372,90 @@ class PlotlyRenderer:
                     yaxis_title=str(line_y).replace("_", " ").title(),
                 )
 
+        # 5b. Area Chart (Single or Multi-Series Area)
+        elif chart_type == "area" and len(cols) >= 1:
+            area_x = x_col if x_col in cols else cols[0]
+            rem_y = [c for c in cols if c != area_x and c != color_col]
+            area_y = y_col if (isinstance(y_col, str) and y_col in cols and y_col != area_x) else (rem_y[0] if rem_y else area_x)
+            x_1d = ensure_1d(df[area_x], str(area_x))
+            y_1d = ensure_1d(df[area_y], str(area_y))
+            has_series = bool(
+                color_col and color_col in cols and color_col not in (area_x, area_y)
+                and 1 < df[color_col].nunique() <= 12
+            )
+            if has_series:
+                clean_area_df = pd.DataFrame({
+                    area_x: x_1d,
+                    area_y: y_1d,
+                    color_col: ensure_1d(df[color_col], str(color_col)),
+                })
+                fig = px.area(
+                    clean_area_df,
+                    x=area_x,
+                    y=area_y,
+                    color=color_col,
+                    title=title,
+                    color_discrete_map=STABLE_CATEGORY_COLORS,
+                    color_discrete_sequence=POWER_BI_PALETTE,
+                )
+            else:
+                clean_area_df = pd.DataFrame({area_x: x_1d, area_y: y_1d})
+                fig = px.area(
+                    clean_area_df,
+                    x=area_x,
+                    y=area_y,
+                    title=title,
+                    color_discrete_sequence=[POWER_BI_PALETTE[2]],
+                )
+            fig.update_traces(line=dict(width=2.5))
+            fig.update_layout(
+                xaxis_title=str(area_x).replace("_", " ").title(),
+                yaxis_title=str(area_y).replace("_", " ").title(),
+            )
+
+        # 5c. Heatmap (Correlation Matrix or Pivot Table)
+        elif chart_type == "heatmap" and len(cols) >= 1:
+            numeric_cols = [c for c in cols if pd.api.types.is_numeric_dtype(df[c])]
+            if len(numeric_cols) >= 2 and (not color_col or color_col not in cols):
+                corr = df[numeric_cols].corr(numeric_only=True).round(2)
+                fig = px.imshow(
+                    corr,
+                    text_auto=True,
+                    color_continuous_scale="RdBu_r",
+                    zmin=-1,
+                    zmax=1,
+                    aspect="auto",
+                    title=title,
+                )
+            elif len(cols) >= 3:
+                hx = x_col if x_col in cols else cols[0]
+                hy = color_col if (color_col and color_col in cols and color_col != hx) else (cols[1] if cols[1] != hx else cols[2])
+                hz = next((c for c in cols if c not in (hx, hy) and pd.api.types.is_numeric_dtype(df[c])), cols[-1])
+                pivot = df.pivot_table(index=hy, columns=hx, values=hz, aggfunc="mean", fill_value=0)
+                fig = px.imshow(
+                    pivot,
+                    text_auto=".1f",
+                    color_continuous_scale="Viridis",
+                    aspect="auto",
+                    title=title,
+                )
+            else:
+                mat = df[[cols[0]]].head(20)
+                fig = px.imshow(mat, aspect="auto", color_continuous_scale="Viridis", title=title)
+
+        # 5d. KPI / Card Indicator
+        elif chart_type in ("kpi", "kpi_card", "card") and len(cols) >= 1:
+            val_col = y_col if (isinstance(y_col, str) and y_col in cols) else next((c for c in cols if pd.api.types.is_numeric_dtype(df[c])), cols[0])
+            raw_val = pd.to_numeric(df[val_col], errors="coerce").dropna()
+            kpi_num = float(raw_val.iloc[0]) if len(raw_val) == 1 else (float(raw_val.sum()) if not raw_val.empty else 0.0)
+            fig = go.Figure(go.Indicator(
+                mode="number",
+                value=kpi_num,
+                title={"text": f"<span style='font-size:15px;color:#94a3b8'>{str(val_col).replace('_', ' ').title()}</span>"},
+                number={"font": {"size": 64, "color": "#22d3ee"}, "valueformat": ",.2f" if kpi_num % 1 else ",.0f"},
+            ))
+            fig.update_layout(title=title, height=280)
+
         # 6. Box Plot
         elif chart_type in ("box", "box_plot") and (x_col in cols or len(cols) >= 1):
             target_x = x_col if x_col in cols else cols[0]
@@ -390,7 +509,11 @@ class PlotlyRenderer:
             cat_col = x_col if x_col in cols else cols[0]
             val_col = y_col if y_col in cols else (cols[1] if len(cols) > 1 else cols[0])
 
-            is_horizontal = (len(df) > 8 or orientation == "horizontal" or chart_type == "horizontal_bar")
+            is_horizontal = (
+                orientation == "horizontal"
+                or chart_type in ("horizontal_bar", "clustered_bar", "stacked_bar")
+                or (chart_type not in ("clustered_column", "stacked_column") and len(df) > 8 and orientation != "vertical")
+            )
             clean_bar_df = pd.DataFrame({
                 cat_col: ensure_1d(df[cat_col], str(cat_col)),
                 val_col: ensure_1d(df[val_col], str(val_col)),
@@ -439,14 +562,17 @@ class PlotlyRenderer:
             hovermode="closest",
             font=dict(color="#f1f5f9", family="Inter, system-ui, sans-serif", size=12),
             title_font=dict(size=15, color="#f8fafc", family="Inter, system-ui, sans-serif"),
-            margin=dict(l=45, r=40, t=55, b=45),
+            margin=dict(l=45, r=35, t=60, b=70),
+            legend=dict(orientation="h", y=-0.22, x=0.5, xanchor="center", yanchor="top"),
             xaxis=dict(
+                automargin=True,
                 gridcolor="#1e293b",
                 zerolinecolor="#334155",
                 tickfont=dict(color="#94a3b8"),
                 showgrid=True,
             ),
             yaxis=dict(
+                automargin=True,
                 gridcolor="#1e293b",
                 zerolinecolor="#334155",
                 tickfont=dict(color="#94a3b8"),
@@ -461,7 +587,31 @@ class PlotlyRenderer:
         json_filepath = os.path.join(settings.CHARTS_DIR, json_filename)
         png_filepath = os.path.join(settings.CHARTS_DIR, png_filename)
 
-        chart_json_str = pio.to_json(fig)
+        # Serialize with plain JSON arrays (avoid Plotly 6 base64 {dtype, bdata} objects that Plotly.js 2.x cannot decode)
+        def _to_plain(val):
+            if isinstance(val, np.ndarray):
+                return [_to_plain(v) for v in val.tolist()]
+            if isinstance(val, (pd.Series, pd.Index)):
+                return [_to_plain(v) for v in val.tolist()]
+            if isinstance(val, dict):
+                return {str(k): _to_plain(v) for k, v in val.items()}
+            if isinstance(val, (list, tuple)):
+                return [_to_plain(v) for v in val]
+            if isinstance(val, np.integer):
+                return int(val)
+            if isinstance(val, np.floating):
+                fval = float(val)
+                return None if (np.isnan(fval) or np.isinf(fval)) else fval
+            if isinstance(val, np.bool_):
+                return bool(val)
+            if pd.isna(val) if not isinstance(val, (str, bytes)) else False:
+                return None
+            if hasattr(val, "isoformat"):
+                return val.isoformat()
+            return val
+
+        plain_fig_dict = _to_plain(fig.to_dict())
+        chart_json_str = json.dumps(plain_fig_dict, default=str)
         with open(json_filepath, "w", encoding="utf-8") as f:
             f.write(chart_json_str)
 

@@ -523,8 +523,11 @@ class VisualizationAgent:
         2. If analysis_result contains relationship findings: format as comparative DataFrame.
         3. If table_name is available and query requires raw observations: query table with LIMIT.
         """
-        # 1. Use SQL result rows if available
-        if sql_result and sql_result.get("rows"):
+        # 1. Use SQL result rows if available; NEVER fall back to raw table when SQL returned 0 matching rows
+        if sql_result is not None and "rows" in sql_result:
+            if len(sql_result["rows"]) == 0:
+                logger.info("SQL returned 0 rows — skipping raw-table fallback to avoid fake chart.")
+                return None
             df = pd.DataFrame(sql_result["rows"])
             if not df.empty:
                 return df

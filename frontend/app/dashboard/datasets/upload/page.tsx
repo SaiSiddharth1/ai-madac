@@ -2,6 +2,8 @@
 
 import { useState, useRef } from "react";
 import { useRouter } from "next/navigation";
+import { motion } from "framer-motion";
+import { UploadCloud, CheckCircle2, AlertCircle, Loader2, Sparkles } from "lucide-react";
 import { apiUploadDataset } from "@/lib/api";
 
 export default function UploadDatasetPage() {
@@ -61,102 +63,105 @@ export default function UploadDatasetPage() {
   };
 
   return (
-    <div className="animate-fade-in" style={{ maxWidth: "640px" }}>
-      <h1 style={{ fontSize: "1.5rem", fontWeight: 800, marginBottom: "4px" }}>Upload Dataset</h1>
-      <p style={{ color: "var(--text-secondary)", fontSize: "0.9rem", marginBottom: "32px" }}>
-        Upload a CSV or Excel file to begin analysis
-      </p>
+    <div className="max-w-2xl mx-auto animate-fade-in flex flex-col gap-6">
+      <div>
+        <h1 className="text-2xl font-extrabold text-white tracking-tight">Upload Dataset</h1>
+        <p className="text-sm text-slate-400 mt-1">
+          Upload a CSV or Excel file to profile and chat with your data using Gemini
+        </p>
+      </div>
 
-      <form onSubmit={handleSubmit}>
+      <form onSubmit={handleSubmit} className="glass-card p-6 sm:p-8 flex flex-col gap-5">
         {error && (
-          <div style={{ background: "rgba(239,68,68,0.1)", border: "1px solid rgba(239,68,68,0.3)", color: "#fca5a5", padding: "10px 14px", borderRadius: "10px", fontSize: "0.85rem", marginBottom: "16px" }}>
-            {error}
+          <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 flex items-center gap-2 text-rose-200 text-sm">
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" aria-hidden="true" />
+            <span>{error}</span>
           </div>
         )}
 
-        {/* Drop Zone */}
-        <div
-          className={`drop-zone glass-card ${dragActive ? "active" : ""} ${file ? "has-file" : ""}`}
+        <motion.div
+          animate={{ scale: dragActive ? 1.015 : 1 }}
+          transition={{ type: "spring", stiffness: 400, damping: 25 }}
           onDragEnter={handleDrag}
           onDragOver={handleDrag}
           onDragLeave={handleDrag}
           onDrop={handleDrop}
           onClick={() => fileInputRef.current?.click()}
+          className={`rounded-2xl border-2 border-dashed p-12 text-center cursor-pointer transition-colors ${
+            file
+              ? "border-emerald-500/50 bg-emerald-500/5"
+              : dragActive
+              ? "border-cyan-400 bg-cyan-500/10"
+              : "border-indigo-500/30 bg-slate-950/50 hover:border-indigo-400/60 hover:bg-indigo-500/5"
+          }`}
         >
           <input
             ref={fileInputRef}
             type="file"
             accept=".csv,.xlsx"
-            style={{ display: "none" }}
+            className="hidden"
             onChange={(e) => {
               const f = e.target.files?.[0];
               if (f) validateAndSetFile(f);
             }}
           />
+
           {file ? (
-            <div style={{ textAlign: "center" }}>
-              <div style={{ fontSize: "2.5rem", marginBottom: "12px" }}>✅</div>
-              <div style={{ fontWeight: 600, marginBottom: "4px" }}>{file.name}</div>
-              <div style={{ color: "var(--text-muted)", fontSize: "0.85rem" }}>
-                {(file.size / 1024).toFixed(1)} KB • Click to change
+            <div className="flex flex-col items-center gap-2">
+              <CheckCircle2 className="w-11 h-11 text-emerald-400" strokeWidth={1.75} aria-hidden="true" />
+              <div className="font-bold text-white text-base">{file.name}</div>
+              <div className="text-xs text-slate-400">
+                {(file.size / 1024).toFixed(1)} KB • Click to replace
               </div>
             </div>
           ) : (
-            <div style={{ textAlign: "center" }}>
-              <div style={{ fontSize: "2.5rem", marginBottom: "12px" }}>📁</div>
-              <div style={{ fontWeight: 600, marginBottom: "4px" }}>
+            <div className="flex flex-col items-center gap-2">
+              <div className="w-14 h-14 rounded-2xl bg-indigo-500/15 border border-indigo-500/25 flex items-center justify-center mb-1">
+                <UploadCloud className="w-7 h-7 text-cyan-300" strokeWidth={1.75} aria-hidden="true" />
+              </div>
+              <div className="font-semibold text-white">
                 Drop your file here or click to browse
               </div>
-              <div style={{ color: "var(--text-muted)", fontSize: "0.85rem" }}>
+              <div className="text-xs text-slate-400">
                 Supports CSV and XLSX • Max 50MB
               </div>
             </div>
           )}
-        </div>
+        </motion.div>
 
-        {/* Dataset Name */}
-        <div style={{ marginTop: "20px" }}>
-          <label style={{ display: "block", fontSize: "0.85rem", fontWeight: 500, color: "var(--text-secondary)", marginBottom: "6px" }}>
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor="dataset-name" className="text-xs font-semibold uppercase tracking-wider text-slate-400">
             Dataset Name
           </label>
           <input
+            id="dataset-name"
             type="text"
             className="input-field"
-            placeholder="e.g., Finance Data Q3 2024"
+            placeholder="e.g., Customer Insights Q4 2026"
             value={name}
             onChange={(e) => setName(e.target.value)}
           />
         </div>
 
-        {/* Submit */}
-        <button type="submit" className="btn-primary" style={{ width: "100%", marginTop: "24px" }} disabled={!file || loading}>
+        <motion.button
+          type="submit"
+          whileTap={{ scale: 0.98 }}
+          className="btn-primary w-full !py-3"
+          disabled={!file || loading}
+        >
           {loading ? (
             <>
-              <span className="spinner" style={{ width: 20, height: 20 }} /> Uploading & Processing...
+              <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+              <span>Uploading & Profiling…</span>
             </>
           ) : (
-            "Upload & Analyze"
+            <>
+              <Sparkles className="w-4 h-4" aria-hidden="true" />
+              <span>Upload & Analyze</span>
+            </>
           )}
-        </button>
+        </motion.button>
       </form>
-
-      <style jsx>{`
-        .drop-zone {
-          padding: 48px 24px;
-          cursor: pointer;
-          text-align: center;
-          transition: all 0.3s ease;
-          border-style: dashed !important;
-        }
-        .drop-zone:hover, .drop-zone.active {
-          border-color: var(--primary) !important;
-          background: rgba(99, 102, 241, 0.05);
-        }
-        .drop-zone.has-file {
-          border-color: var(--success) !important;
-          border-style: solid !important;
-        }
-      `}</style>
     </div>
   );
 }

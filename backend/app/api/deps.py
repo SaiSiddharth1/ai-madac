@@ -2,6 +2,7 @@
 API dependencies — database sessions, current user extraction.
 """
 
+from typing import Optional
 from uuid import UUID
 
 from fastapi import Depends, HTTPException, status
@@ -13,7 +14,25 @@ from app.core.security import decode_access_token
 from app.db.database import AsyncSessionLocal
 from app.db.models import User
 
-security_scheme = HTTPBearer()
+security_scheme = HTTPBearer(auto_error=False)
+
+GUEST_EMAIL = "guest@aimadac.local"
+
+
+async def _get_or_create_guest_user(db: AsyncSession) -> User:
+    """Return the shared local guest user when login is optional/omitted."""
+    result = await db.execute(select(User).where(User.email == GUEST_EMAIL))
+    guest = result.scalar_one_or_none()
+    if guest is None:
+        guest = User(
+            name="Guest User",
+            email=GUEST_EMAIL,
+            password_hash="guest-no-login",
+        )
+        db.add(guest)
+        await db.commit()
+        await db.refresh(guest)
+    return guest
 
 
 async def get_db():
@@ -27,13 +46,16 @@ async def get_db():
 
 
 async def get_current_user(
-    credentials: HTTPAuthorizationCredentials = Depends(security_scheme),
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security_scheme),
     db: AsyncSession = Depends(get_db),
 ) -> User:
     """
-    Extract and validate the current user from JWT token.
-    Raises 401 if token is invalid or user not found.
+    Extract and validate the current user from JWT token when provided.
+    Falls back to a local guest user when no token is supplied (optional login).
     """
+    if credentials is None or not credentials.credentials:
+        return await _get_or_create_guest_user(db)
+
     token = credentials.credentials
     payload = decode_access_token(token)
 

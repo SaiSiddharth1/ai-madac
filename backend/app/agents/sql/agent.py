@@ -16,7 +16,7 @@ import sqlalchemy as sa
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from app.agents.state import AgentState
-from app.core.llm_provider import get_llm
+from app.core.llm_provider import extract_llm_text, get_llm
 from app.db.database import sync_engine
 from app.schemas.query_contract import QueryContract, AnalysisSpec
 from app.schemas.analysis_spec_validator import AnalysisSpecValidator
@@ -174,14 +174,220 @@ class SQLAgent:
                 "agents_used": state.get("agents_used", []) + ["sql_agent"],
             }
 
+        # Handle missing values inspection accurately across all columns
+        if re.search(r"\b(?:missing values?|null values?|empty values?|na values?|nan values?|which columns.*missing|columns.*missing)\b", q_clean):
+            all_cols = [str(c.get("name")) for c in schema_cols if isinstance(c, dict) and c.get("name")]
+            try:
+                miss_sql = f'SELECT * FROM "{safe_table}"'
+                df_all = pd.read_sql(sa.text(miss_sql), con=sync_engine)
+                total_len = len(df_all)
+                miss_rows = []
+                for col in all_cols:
+                    s = df_all[col]
+                    null_cnt = int(s.isna().sum())
+                    empty_cnt = int((s.astype(str).str.strip() == "").sum() - s.isna().sum()) if s.dtype == object else 0
+                    missing_cnt = max(null_cnt, 0) + max(empty_cnt, 0)
+                    miss_rows.append({
+                        "column": col,
+                        "missing_count": missing_cnt,
+                        "missing_pct": round((missing_cnt / total_len) * 100, 2) if total_len else 0.0,
+                        "non_null_count": total_len - missing_cnt,
+                    })
+                miss_rows.sort(key=lambda r: r["missing_count"], reverse=True)
+                miss_cols = ["column", "missing_count", "missing_pct", "non_null_count"]
+                return {
+                    "sql_query": miss_sql,
+                    "sql_result": {
+                        "query": miss_sql,
+                        "source_question": question,
+                        "analysis_plan": contract.model_dump(),
+                        "columns": miss_cols,
+                        "rows": miss_rows,
+                        "row_count": len(miss_rows),
+                        "displayed_row_count": len(miss_rows),
+                        "response_type": "GROUPED",
+                        "metric_name": "Missing Values Summary",
+                    },
+                    "validated_result": {
+                        "question_id": query_id,
+                        "dataset_id": dataset_id,
+                        "operation": "SUMMARY",
+                        "columns_used": miss_cols,
+                        "result": miss_rows,
+                        "row_count": len(miss_rows),
+                        "validated": True,
+                        "query": miss_sql,
+                        "response_type": "GROUPED",
+                    },
+                    "agents_used": state.get("agents_used", []) + ["sql_agent"],
+                }
+            except Exception as e:
+                logger.warning("Missing value inspection failed: %s", e)
+
+        # Handle unique values in categorical columns accurately
+        if re.search(r"\bunique values?\b.*\bcategorical\b|\bcategorical\b.*\bunique\b", q_clean):
+            cat_cols = [
+                str(c.get("name"))
+                for c in schema_cols
+                if isinstance(c, dict)
+                and c.get("name")
+                and not any(t in str(c.get("dtype", "")).lower() for t in ("int", "float", "double", "decimal", "numeric", "number"))
+            ]
+            try:
+                if cat_cols:
+                    quoted_cat = ", ".join(f'"{c}"' for c in cat_cols)
+                    cat_sql = f'SELECT {quoted_cat} FROM "{safe_table}"'
+                    df_cat = pd.read_sql(sa.text(cat_sql), con=sync_engine)
+                    cat_rows = []
+                    for col in cat_cols:
+                        s = df_cat[col].dropna()
+                        top_vals = ", ".join(str(v) for v in s.value_counts().head(5).index.tolist())
+                        cat_rows.append({
+                            "column": col,
+                            "unique_count": int(s.nunique()),
+                            "sample_values": top_vals,
+                        })
+                    out_cols = ["column", "unique_count", "sample_values"]
+                    return {
+                        "sql_query": cat_sql,
+                        "sql_result": {
+                            "query": cat_sql,
+                            "source_question": question,
+                            "analysis_plan": contract.model_dump(),
+                            "columns": out_cols,
+                            "rows": cat_rows,
+                            "row_count": len(cat_rows),
+                            "displayed_row_count": len(cat_rows),
+                            "response_type": "GROUPED",
+                            "metric_name": "Categorical Unique Values",
+                        },
+                        "validated_result": {
+                            "question_id": query_id,
+                            "dataset_id": dataset_id,
+                            "operation": "SUMMARY",
+                            "columns_used": out_cols,
+                            "result": cat_rows,
+                            "row_count": len(cat_rows),
+                            "validated": True,
+                            "query": cat_sql,
+                            "response_type": "GROUPED",
+                        },
+                        "agents_used": state.get("agents_used", []) + ["sql_agent"],
+                    }
+            except Exception as e:
+                logger.warning("Categorical unique inspection failed: %s", e)
+
+        # Handle basic/summary/descriptive statistics requests with real computed stats
+        asks_summary_stats = (
+            contract.intent == "SUMMARY"
+            and not contract.group_by
+            and not contract.aggregation
+        ) or bool(re.search(r"\b(?:basic|summary|descriptive)\s+(?:stat(?:istic)?s?|metrics)\b|\bdescribe\s+(?:the\s+)?(?:dataset|data|numerical|numeric|columns)\b|\bsummary\s+of\s+(?:this\s+|the\s+)?dataset\b", q_clean))
+        if asks_summary_stats and not contract.filters:
+            numeric_cols = [
+                str(c.get("name"))
+                for c in schema_cols
+                if isinstance(c, dict)
+                and c.get("name")
+                and any(t in str(c.get("dtype", "")).lower() for t in ("int", "float", "double", "decimal", "numeric", "number"))
+            ]
+            try:
+                if numeric_cols:
+                    quoted_num = ", ".join(f'"{c}"' for c in numeric_cols)
+                    stats_sql = f'SELECT {quoted_num} FROM "{safe_table}"'
+                    df_num = pd.read_sql(sa.text(stats_sql), con=sync_engine)
+                    stat_rows = []
+                    for col in numeric_cols:
+                        s = pd.to_numeric(df_num[col], errors="coerce").dropna()
+                        if s.empty:
+                            continue
+                        stat_rows.append({
+                            "column": col,
+                            "count": int(s.count()),
+                            "mean": round(float(s.mean()), 2),
+                            "std": round(float(s.std()), 2) if len(s) > 1 else 0.0,
+                            "min": round(float(s.min()), 2),
+                            "p25": round(float(s.quantile(0.25)), 2),
+                            "median": round(float(s.median()), 2),
+                            "p75": round(float(s.quantile(0.75)), 2),
+                            "max": round(float(s.max()), 2),
+                        })
+                    stat_cols = ["column", "count", "mean", "std", "min", "p25", "median", "p75", "max"]
+                else:
+                    all_cols = [str(c.get("name")) for c in schema_cols if isinstance(c, dict) and c.get("name")]
+                    stats_sql = f'SELECT * FROM "{safe_table}"'
+                    df_all = pd.read_sql(sa.text(stats_sql), con=sync_engine)
+                    stat_rows = []
+                    for col in all_cols:
+                        s = df_all[col].dropna()
+                        top_val = str(s.mode().iloc[0]) if not s.empty else None
+                        stat_rows.append({
+                            "column": col,
+                            "non_null_count": int(s.count()),
+                            "unique_count": int(s.nunique()),
+                            "top_value": top_val,
+                        })
+                    stat_cols = ["column", "non_null_count", "unique_count", "top_value"]
+
+                return {
+                    "sql_query": stats_sql,
+                    "sql_result": {
+                        "query": stats_sql,
+                        "source_question": question,
+                        "analysis_plan": contract.model_dump(),
+                        "columns": stat_cols,
+                        "rows": stat_rows,
+                        "row_count": len(stat_rows),
+                        "displayed_row_count": len(stat_rows),
+                        "response_type": "GROUPED",
+                        "metric_name": "Summary Statistics",
+                    },
+                    "validated_result": {
+                        "question_id": query_id,
+                        "dataset_id": dataset_id,
+                        "operation": "SUMMARY",
+                        "columns_used": numeric_cols if numeric_cols else stat_cols,
+                        "result": stat_rows,
+                        "row_count": len(stat_rows),
+                        "validated": True,
+                        "query": stats_sql,
+                        "response_type": "GROUPED",
+                    },
+                    "agents_used": state.get("agents_used", []) + ["sql_agent"],
+                }
+            except Exception as e:
+                logger.warning("Summary statistics computation failed, falling back to contract SQL: %s", e)
+
         # Deterministic Query Generation from validated contract
         sql_query = self._build_query_from_contract(contract, schema, safe_table)
+
+        # Detect questions that need Gemini Text-to-SQL for accurate multi-metric, grouped, or multi-attribute SQL
+        metric_word_hits = len(re.findall(r"\b(?:min(?:imum)?|max(?:imum)?|avg|average|mean|sum|total|median|count)\b", q_clean))
+        asks_multi_metric = metric_word_hits >= 2 or str(contract.aggregation or "").upper() == "MULTIPLE"
+        asks_breakdown = bool(re.search(
+            r"\b(?:by|per|across|compare|comparison|versus|vs\.?|breakdown|each|rank(?:ing|ed)?|partition|top\s+\w+\s+.+\s+in\s+each|delivered and cancelled|cancelled and delivered|male and female|female and male)\b",
+            q_clean,
+        ))
+        asks_multi_attrs = bool(re.search(
+            r"\b(?:retrieve|including|include|with|list|show|find|get|which)\b.*\b(?:top\s+\d+|most expensive|highest|lowest|cheapest|latest|oldest|orders?|records?|customers?|products?)\b|\b(?:including|along with|and)\b.*,",
+            q_clean,
+        ))
+        used_gemini_sql = False
+        if (asks_multi_attrs or asks_multi_metric or asks_breakdown) and contract.answer_type not in ("SUMMARY",):
+            gemini_sql = self._generate_sql_with_gemini(question, schema, safe_table)
+            if gemini_sql:
+                sql_query = gemini_sql
+                used_gemini_sql = True
 
         # Validate SQL
         is_valid, error_msg = validate_sql(sql_query)
         if not is_valid:
-            logger.warning(f"Contract SQL invalid: {error_msg}. Using fallback query builder.")
-            sql_query = self._build_fallback_query(question, schema, safe_table)
+            logger.warning(f"Primary SQL invalid: {error_msg}. Trying Gemini Text-to-SQL fallback.")
+            gemini_sql = self._generate_sql_with_gemini(question, schema, safe_table)
+            if gemini_sql and validate_sql(gemini_sql)[0]:
+                sql_query = gemini_sql
+            else:
+                sql_query = self._build_fallback_query(question, schema, safe_table)
 
         logger.info("========== AI-MADAC DEBUG ==========\nGENERATED SQL:\n%s", sql_query)
 
@@ -190,19 +396,25 @@ class SQLAgent:
             escaped_sql = sql_query.replace("%", "%%") if ("%" in sql_query and not re.search(r"%\([a-zA-Z0-9_]+\)s", sql_query)) else sql_query
             df = pd.read_sql(sa.text(escaped_sql), con=sync_engine)
 
-            # Phase 6: Strict Result Validation against Query Contract
-            df, sql_query = self._validate_and_repair_result(df, contract, schema, safe_table, sql_query)
+            # Phase 6: Strict Result Validation against Query Contract (skip replacing valid Gemini SQL)
+            if not used_gemini_sql:
+                df, sql_query = self._validate_and_repair_result(df, contract, schema, safe_table, sql_query)
 
             columns = df.columns.tolist()
             # Clean missing values and deeply convert datetimes/timestamps/decimals to JSON-serializable primitives
             rows = to_json_safe(df)
+
+            # Determine true response_type from the actual returned shape so multi-column/multi-row Gemini results aren't forced into SCALAR
+            actual_response_type = contract.answer_type
+            if len(columns) >= 2 and actual_response_type == "SCALAR":
+                actual_response_type = "GROUPED"
 
             # Extract scalar properties if scalar result
             scalar_value = None
             formatted_value = None
             metric_name = None
 
-            if contract.answer_type == "SCALAR" and len(rows) >= 1 and len(columns) >= 1:
+            if actual_response_type == "SCALAR" and len(rows) == 1 and len(columns) == 1:
                 col = columns[0]
                 raw_val = rows[0].get(col)
                 scalar_value = to_json_safe(raw_val)
@@ -240,7 +452,7 @@ class SQLAgent:
                 "rows": rows[:1000],
                 "row_count": len(df),
                 "displayed_row_count": len(rows[:1000]),
-                "response_type": contract.answer_type,
+                "response_type": actual_response_type,
                 "scalar_value": scalar_value,
                 "formatted_value": formatted_value,
                 "metric_name": metric_name,
@@ -258,7 +470,7 @@ class SQLAgent:
                 "row_count": len(df),
                 "validated": True,
                 "query": sql_query,
-                "response_type": contract.answer_type,
+                "response_type": actual_response_type,
                 "scalar_value": scalar_value,
                 "formatted_value": formatted_value,
                 "metric_name": metric_name,
@@ -280,6 +492,48 @@ class SQLAgent:
                 "errors": state.get("errors", []) + [f"SQL Execution Error: {str(e)}"],
                 "agents_used": state.get("agents_used", []) + ["sql_agent"],
             }
+
+    def _generate_sql_with_gemini(
+        self,
+        question: str,
+        schema: dict[str, Any],
+        safe_table: str,
+    ) -> Optional[str]:
+        """Use Gemini to generate a safe, read-only SQLite SELECT query grounded in the exact dataset schema."""
+        try:
+            cols_info = []
+            for c in (schema.get("columns", []) if isinstance(schema, dict) else []):
+                if isinstance(c, dict) and c.get("name"):
+                    samples = ", ".join(str(s) for s in (c.get("sample_values") or [])[:4])
+                    cols_info.append(f'- "{c["name"]}" ({c.get("dtype", "text")}) samples: [{samples}]')
+            schema_text = "\n".join(cols_info)
+            prompt = (
+                f'You are an expert SQLite data engineer. Write ONE valid, read-only SQLite SELECT query '
+                f'against table "{safe_table}" to accurately answer the user question.\n'
+                f'RULES:\n'
+                f'1. Output ONLY raw SQL (no markdown fences, no explanation).\n'
+                f'2. Quote EVERY column name and the table name with double quotes.\n'
+                f'3. Use ONLY columns listed below. Include all attributes explicitly requested by the user.\n'
+                f'4. For string equality/city/name filters, use case-insensitive matching: LOWER("Col") = LOWER(\'val\') or LIKE.\n'
+                f'5. For numeric sorting/top-N on columns that may be stored as text, use CAST("Col" AS REAL).\n'
+                f'6. NEVER emit INSERT, UPDATE, DELETE, DROP, ALTER, or multiple statements.\n\n'
+                f'COLUMNS:\n{schema_text}\n\n'
+                f'USER QUESTION: {question}'
+            )
+            llm = get_llm(temperature=0.0)
+            resp = llm.invoke(prompt)
+            raw_sql = extract_llm_text(resp.content)
+            if raw_sql.startswith("```"):
+                raw_sql = raw_sql.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+            raw_sql = raw_sql.rstrip(";").strip()
+            ok, err = validate_sql(raw_sql)
+            if ok:
+                logger.info("Gemini Text-to-SQL generated valid query: %s", raw_sql)
+                return raw_sql
+            logger.warning("Gemini Text-to-SQL failed validation (%s): %s", err, raw_sql)
+        except Exception as e:
+            logger.warning("Gemini Text-to-SQL failed: %s", e)
+        return None
 
     def _build_query_from_contract(
         self,

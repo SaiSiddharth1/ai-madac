@@ -14,6 +14,16 @@ from app.config import settings
 logger = logging.getLogger(__name__)
 
 
+def extract_llm_text(content) -> str:
+    """Normalize LangChain LLM response content (str or list of content blocks) to plain text."""
+    if isinstance(content, list):
+        return "".join(
+            str(part.get("text", part) if isinstance(part, dict) else part)
+            for part in content
+        ).strip()
+    return str(content or "").strip()
+
+
 def get_llm(
     provider: Optional[str] = None,
     model_name: Optional[str] = None,
@@ -67,7 +77,7 @@ def get_llm(
             temperature=temperature,
             google_api_key=settings.GOOGLE_API_KEY,
             max_retries=2,
-            timeout=15,
+            timeout=45,
         )
 
     elif selected_provider == "openai":
@@ -100,7 +110,7 @@ def get_llm(
                 temperature=temperature,
                 google_api_key=settings.GOOGLE_API_KEY,
                 max_retries=2,
-                timeout=15,
+                timeout=45,
             )
         from langchain_openai import ChatOpenAI
         return ChatOpenAI(

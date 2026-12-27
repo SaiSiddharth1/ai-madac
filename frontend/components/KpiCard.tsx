@@ -1,6 +1,7 @@
 "use client";
 
-import React from "react";
+import { motion } from "framer-motion";
+import { Target, Lightbulb, SlidersHorizontal, Sparkles } from "lucide-react";
 
 interface KpiCardProps {
   label: string;
@@ -21,92 +22,47 @@ export default function KpiCard({
 }: KpiCardProps) {
   const whatThisShows = explanation?.what_this_shows;
   const params = explanation?.parameters_used || [];
-  const allInsights = (explanation?.key_insights && explanation.key_insights.length > 0)
-    ? explanation.key_insights
-    : insights;
+  const allInsights =
+    explanation?.key_insights && explanation.key_insights.length > 0
+      ? explanation.key_insights
+      : insights;
 
   return (
-    <div
-      style={{
-        margin: "16px 0",
-        borderRadius: "16px",
-        background: "linear-gradient(135deg, rgba(20, 24, 48, 0.95), rgba(13, 16, 35, 0.98))",
-        border: "1px solid rgba(99, 102, 241, 0.35)",
-        boxShadow: "0 8px 32px rgba(0, 0, 0, 0.37), inset 0 1px 0 rgba(255, 255, 255, 0.1)",
-        overflow: "hidden",
-      }}
+    <motion.div
+      initial={{ opacity: 0, y: 10, scale: 0.99 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      transition={{ type: "spring", stiffness: 360, damping: 28 }}
+      className="rounded-2xl border border-indigo-500/30 bg-gradient-to-br from-indigo-950/60 via-slate-950/90 to-cyan-950/35 shadow-[0_12px_40px_rgba(0,0,0,0.4)] overflow-hidden"
     >
-      {/* KPI Top Hero Header */}
-      <div
-        style={{
-          padding: "24px 28px",
-          borderBottom: "1px solid rgba(255, 255, 255, 0.08)",
-          background: "radial-gradient(ellipse at top left, rgba(99, 102, 241, 0.15), transparent 70%)",
-        }}
-      >
-        <div
-          style={{
-            fontSize: "0.85rem",
-            fontWeight: 700,
-            textTransform: "uppercase",
-            letterSpacing: "1px",
-            color: "#a5b4fc",
-            marginBottom: "8px",
-            display: "flex",
-            alignItems: "center",
-            gap: "8px",
-          }}
-        >
-          <span>🎯</span> {label}
+      <div className="px-6 py-5 border-b border-white/5 flex flex-col gap-2">
+        <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-[0.1em] text-indigo-300">
+          <Target className="w-4 h-4 text-cyan-400" strokeWidth={2} aria-hidden="true" />
+          <span>{label}</span>
         </div>
-        <div
-          style={{
-            fontSize: "2.6rem",
-            fontWeight: 800,
-            color: "#f8fafc",
-            fontFamily: "Inter, system-ui, sans-serif",
-            letterSpacing: "-0.5px",
-            lineHeight: 1.1,
-            textShadow: "0 2px 12px rgba(99, 102, 241, 0.4)",
-          }}
-        >
+        <div className="text-4xl sm:text-5xl font-extrabold tracking-tight gradient-text leading-tight">
           {String(value)}
         </div>
       </div>
 
-      {/* Structured Insights & Explanation Panels */}
-      <div style={{ padding: "20px 28px", display: "flex", flexDirection: "column", gap: "16px" }}>
-        {/* What this means */}
+      <div className="px-6 py-4 flex flex-col gap-4">
         {whatThisShows && (
-          <div>
-            <div style={{ fontSize: "0.78rem", fontWeight: 700, color: "#94a3b8", textTransform: "uppercase", letterSpacing: "0.5px", marginBottom: "4px" }}>
-              💡 What this means
-            </div>
-            <div style={{ fontSize: "0.9rem", color: "#e2e8f0", lineHeight: 1.5 }}>
-              {whatThisShows}
-            </div>
+          <div className="flex items-start gap-2.5">
+            <Lightbulb className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" strokeWidth={1.8} aria-hidden="true" />
+            <p className="text-sm text-slate-200 leading-relaxed">{whatThisShows}</p>
           </div>
         )}
 
-        {/* Parameters used */}
         {params.length > 0 && (
-          <div>
-            <div style={{ fontSize: "0.78rem", fontWeight: 700, color: "#94a3b8", textTransform: "uppercase", letterSpacing: "0.5px", marginBottom: "6px" }}>
-              ⚙️ Parameters used
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+              <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Parameters Used</span>
             </div>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
+            <div className="flex flex-wrap gap-1.5">
               {params.map((p, idx) => (
                 <span
                   key={idx}
-                  style={{
-                    background: "rgba(99, 102, 241, 0.12)",
-                    border: "1px solid rgba(99, 102, 241, 0.25)",
-                    color: "#c7d2fe",
-                    padding: "4px 10px",
-                    borderRadius: "6px",
-                    fontSize: "0.78rem",
-                    fontWeight: 500,
-                  }}
+                  className="px-2.5 py-1 rounded-lg bg-indigo-500/10 border border-indigo-500/25 text-indigo-200 text-xs font-medium"
                 >
                   {p}
                 </span>
@@ -115,22 +71,20 @@ export default function KpiCard({
           </div>
         )}
 
-        {/* Key insight */}
         {allInsights.length > 0 && (
-          <div style={{ background: "rgba(16, 185, 129, 0.08)", border: "1px solid rgba(16, 185, 129, 0.2)", borderRadius: "10px", padding: "12px 16px" }}>
-            <div style={{ fontSize: "0.78rem", fontWeight: 700, color: "#6ee7b7", textTransform: "uppercase", letterSpacing: "0.5px", marginBottom: "6px" }}>
-              📌 Key Insight
+          <div className="rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-4 py-3">
+            <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-emerald-300 mb-2">
+              <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Key Insights</span>
             </div>
-            <ul style={{ margin: 0, paddingLeft: "18px", color: "#d1fae5", fontSize: "0.85rem", lineHeight: 1.5 }}>
+            <ul className="space-y-1.5 text-xs sm:text-sm text-emerald-100/90 leading-relaxed list-disc pl-4">
               {allInsights.map((ins, idx) => (
-                <li key={idx} style={{ marginBottom: idx < allInsights.length - 1 ? "4px" : 0 }}>
-                  {ins}
-                </li>
+                <li key={idx}>{ins}</li>
               ))}
             </ul>
           </div>
         )}
       </div>
-    </div>
+    </motion.div>
   );
 }

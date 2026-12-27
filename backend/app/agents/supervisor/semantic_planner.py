@@ -12,7 +12,7 @@ from typing import Any, Optional
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from app.core.llm_provider import get_llm
+from app.core.llm_provider import extract_llm_text, get_llm
 from app.schemas.query_contract import CalculationSpec, FilterSpec, HavingSpec, OperandSpec, QueryContract, SortSpec
 from app.schemas.analysis_spec_validator import AnalysisSpecValidator
 from app.utils.schema_resolver import SchemaResolver, normalize_term
@@ -151,7 +151,7 @@ USER QUESTION:
                 HumanMessage(content=user_prompt),
             ]
             response = self.llm.invoke(messages)
-            raw = response.content.strip()
+            raw = extract_llm_text(response.content)
             if raw.startswith("```"):
                 raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
 
@@ -345,8 +345,18 @@ USER QUESTION:
             bool(re.search(r"\bsales\b", q_lower)) and not is_sales_dept_or_role
         )
         asks_products = bool(re.search(r"\b(?:products?|item|sku)\b", q_lower))
-        has_sales = bool(SchemaResolver.resolve_column("sales", schema_col_names, schema))
-        has_product = bool(SchemaResolver.resolve_column("product", schema_col_names, schema))
+        has_sales = bool(SchemaResolver.resolve_column("sales", schema_col_names, schema)) or any(
+            any(tok in str(c).lower() for tok in ("net_amount", "net amount", "total_amount", "total amount", "revenue", "gross_amount", "order_value", "amount", "turnover", "subtotal"))
+            for c in schema_col_names
+        ) or (
+            bool(contract.measure_column)
+            and contract.measure_column in schema_col_names
+            and SchemaResolver.is_numeric_column(contract.measure_column, schema)
+        )
+        has_product = bool(SchemaResolver.resolve_column("product", schema_col_names, schema)) or any(
+            any(tok in str(c).lower() for tok in ("product", "item", "sku", "category"))
+            for c in schema_col_names
+        )
 
         if (asks_sales_metric and not has_sales) or (asks_products and not has_product):
             contract.is_related_to_dataset = False
