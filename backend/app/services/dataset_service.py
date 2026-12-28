@@ -9,7 +9,7 @@ import time
 import uuid
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import pandas as pd
 from fastapi import UploadFile, HTTPException, status
@@ -61,15 +61,43 @@ def _sanitize_column_names(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def classify_semantic_type(series: pd.Series) -> str:
+    """Classify any column universally as numeric, datetime, boolean, categorical, or text."""
+    if pd.api.types.is_bool_dtype(series):
+        return "boolean"
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return "datetime"
+    if pd.api.types.is_numeric_dtype(series):
+        return "numeric"
+
+    non_null = series.dropna()
+    if non_null.empty:
+        return "text"
+
+    str_vals = non_null.astype(str).str.strip()
+    n_total = len(str_vals)
+    n_unique = int(str_vals.nunique())
+    unique_ratio = n_unique / max(n_total, 1)
+    avg_len = float(str_vals.str.len().mean())
+
+    # Long free-form values or very high-cardinality descriptive strings are text
+    if avg_len > 40 or (n_unique > 50 and unique_ratio > 0.7 and avg_len > 15):
+        return "text"
+    if n_unique <= 50 or unique_ratio <= 0.5:
+        return "categorical"
+    return "text"
+
+
 def _extract_schema_info(df: pd.DataFrame) -> dict[str, Any]:
-    """Extract column names, types, and sample values for the schema."""
+    """Extract column names, raw dtypes, semantic types, and sample values for the schema."""
     schema = {"columns": []}
     for col in df.columns:
         col_info = {
             "name": col,
             "dtype": str(df[col].dtype),
+            "semantic_type": classify_semantic_type(df[col]),
             "nullable": bool(df[col].isnull().any()),
-            "unique_count": int(df[col].nunique()),
+            "unique_count": int(df[col].nunique(dropna=True)),
             "sample_values": [str(v) for v in df[col].dropna().head(5).tolist()],
         }
         schema["columns"].append(col_info)
@@ -86,7 +114,7 @@ def _read_csv_with_recovery(content: bytes) -> tuple[pd.DataFrame, str]:
 
 
 def _clean_dataframe(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Apply conservative quality fixes while preserving usable source records."""
+    """Apply conservative quality fixes while preserving all valid source records."""
     original_rows = len(df)
     df = df.copy()
     df.columns = [re.sub(r"\s+", " ", str(column).strip()) for column in df.columns]
@@ -103,23 +131,17 @@ def _clean_dataframe(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
             "nan": pd.NA,
         })
 
-    # Remove completely blank rows
-    df = df.dropna(how="all")
-    if len(df.columns) > 1:
-        first_column = df.columns[0]
-        footer_mask = (
-            df[first_column].astype("string").str.contains("development bank group|data portal", case=False, na=False)
-            & df.drop(columns=[first_column]).isna().all(axis=1)
-        )
-        df = df.loc[~footer_mask]
+    # Remove completely blank rows only; never silently discard valid duplicate records
+    df = df.dropna(how="all").reset_index(drop=True)
+    removed_blank_rows = original_rows - len(df)
+    duplicate_rows_detected = int(df.duplicated().sum()) if not df.empty else 0
 
-    before_duplicates = len(df)
-    df = df.drop_duplicates().reset_index(drop=True)
     return df, {
         "original_rows": original_rows,
         "clean_rows": len(df),
-        "removed_blank_or_footer_rows": original_rows - before_duplicates,
-        "removed_duplicate_rows": before_duplicates - len(df),
+        "removed_blank_or_footer_rows": removed_blank_rows,
+        "removed_duplicate_rows": 0,
+        "duplicate_rows_detected": duplicate_rows_detected,
         "converted_columns": [],
     }
 
@@ -127,7 +149,7 @@ def _clean_dataframe(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
 async def process_upload(
     file: UploadFile,
     user_id: uuid.UUID,
-    dataset_name: str,
+    dataset_name: Optional[str],
     db: AsyncSession,
 ) -> Dataset:
     """
@@ -190,7 +212,13 @@ async def process_upload(
         )
 
     # --- Sanitize columns ---
+    original_columns = list(df.columns)
     df = _sanitize_column_names(df)
+    renamed_columns = [
+        {"from": orig, "to": clean}
+        for orig, clean in zip(original_columns, df.columns)
+        if orig != clean
+    ]
 
     # --- Generate safe table name ---
     table_name = _generate_table_name()
@@ -202,6 +230,15 @@ async def process_upload(
     df.to_csv(Path(settings.UPLOAD_DIR) / cleaned_file_name, index=False, encoding="utf-8")
     schema_info["cleaning"] = {
         **cleaning_summary,
+        "original_rows": loader_metadata.get("original_rows", cleaning_summary["original_rows"]),
+        "removed_blank_or_footer_rows": (
+            loader_metadata.get("blank_rows_dropped", 0) + cleaning_summary["removed_blank_or_footer_rows"]
+        ),
+        "converted_columns": loader_metadata.get("converted_columns", []),
+        "malformed_rows_skipped": loader_metadata.get("malformed_rows_skipped", 0),
+        "malformed_line_samples": loader_metadata.get("malformed_line_samples", []),
+        "renamed_columns": renamed_columns,
+        "warnings": loader_metadata.get("warnings", []),
         "source_encoding": detected_encoding,
         "detected_delimiter": detected_delimiter,
         "cleaned_file_name": cleaned_file_name,
@@ -287,8 +324,14 @@ async def process_upload(
         column_count=len(df.columns),
         schema_info=schema_info,
     )
-    db.add(dataset)
-    await db.commit()
+    try:
+        db.add(dataset)
+        await db.commit()
+    except Exception as meta_err:
+        await db.rollback()
+        await delete_dataset_table(table_name)
+        logger.error(f"Failed to persist dataset metadata; dropped orphan table '{table_name}': {meta_err}")
+        raise
     logger.info(f"Dataset '{dataset.name}' created with ID {dataset.id}")
 
     # --- Automatically trigger Data Analyst Agent Profiling ---
@@ -297,7 +340,7 @@ async def process_upload(
         from app.core.vector_store import vector_store_service
         from app.db.models import DatasetProfile
 
-        profile_json = data_analyst_agent.profile_dataset(table_name)
+        profile_json = data_analyst_agent.profile_dataset(table_name, schema_info=schema_info)
         profile_record = DatasetProfile(
             dataset_id=dataset.id,
             profile_json=profile_json,

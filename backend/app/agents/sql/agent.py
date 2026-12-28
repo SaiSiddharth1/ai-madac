@@ -16,11 +16,22 @@ import sqlalchemy as sa
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from app.agents.state import AgentState
+from app.agents.sql.coverage_validator import TaskCoverageValidator
+from app.agents.sql.decomposer import query_decomposer
+from app.agents.sql.dependency_graph import DependencyGraph
+from app.agents.sql.execution_optimizer import SQLExecutionOptimizer, SQLExecutionUnit
+from app.agents.sql.generator import sql_generator
+from app.agents.sql.repair_loop import sql_repair_loop
+from app.agents.sql.result_inspector import ResultInspector
+from app.agents.sql.result_validator import SQLResultValidator
+from app.agents.sql.reconciler import FinalResultReconciler
+from app.agents.sql.task_result_store import TaskResult, TaskResultStore
+from app.analytics.calculation_engine import CalculationEngine
 from app.core.llm_provider import extract_llm_text, get_llm
 from app.db.database import sync_engine
 from app.schemas.query_contract import QueryContract, AnalysisSpec
 from app.schemas.analysis_spec_validator import AnalysisSpecValidator
-from app.agents.sql.result_validator import SQLResultValidator
+from app.schemas.query_plan import QueryPlan, TaskSpec
 from app.utils.schema_resolver import SchemaResolver
 from app.utils.serialization import to_json_safe
 from app.utils.sql_validator import sanitize_table_name, validate_sql
@@ -76,44 +87,6 @@ class SQLAgent:
             return {
                 "errors": ["Invalid table name provided for SQL execution."],
                 "sql_result": None,
-            }
-
-        # Retrieve or construct Query Contract / AnalysisSpec
-        contract_data = state.get("query_contract") or state.get("analysis_spec")
-        if not contract_data:
-            from app.agents.supervisor.semantic_planner import semantic_planner
-            contract = semantic_planner.plan_query(
-                question=question,
-                schema=schema,
-                dataset_id=dataset_id,
-                query_id=query_id,
-                dataset_profile=state.get("dataset_profile"),
-            )
-            contract_data = contract.model_dump()
-        else:
-            contract = QueryContract(**contract_data)
-
-        # Enforce AnalysisSpec validation & repair against current schema
-        contract, repairs = AnalysisSpecValidator.validate_and_repair(contract, schema)
-
-        # Check for unrelated question
-        if not contract.is_related_to_dataset or contract.intent == "UNRELATED":
-            unrelated_msg = contract.unrelated_reason or (
-                "I can't generate an answer or chart for this question because it is not related to the currently loaded dataset."
-            )
-            return {
-                "sql_query": "-- Query not related to dataset",
-                "sql_result": {
-                    "query": None,
-                    "columns": [],
-                    "rows": [],
-                    "row_count": 0,
-                    "displayed_row_count": 0,
-                    "message": unrelated_msg,
-                    "response_type": "UNRELATED",
-                },
-                "validated_result": None,
-                "agents_used": state.get("agents_used", []) + ["sql_agent"],
             }
 
         # Handle metadata questions directly
@@ -174,7 +147,7 @@ class SQLAgent:
                 "agents_used": state.get("agents_used", []) + ["sql_agent"],
             }
 
-        # Handle missing values inspection accurately across all columns
+        # Step 0: Direct dataset-agnostic metadata & profiling handlers
         if re.search(r"\b(?:missing values?|null values?|empty values?|na values?|nan values?|which columns.*missing|columns.*missing)\b", q_clean):
             all_cols = [str(c.get("name")) for c in schema_cols if isinstance(c, dict) and c.get("name")]
             try:
@@ -183,9 +156,11 @@ class SQLAgent:
                 total_len = len(df_all)
                 miss_rows = []
                 for col in all_cols:
+                    if col not in df_all.columns:
+                        continue
                     s = df_all[col]
                     null_cnt = int(s.isna().sum())
-                    empty_cnt = int((s.astype(str).str.strip() == "").sum() - s.isna().sum()) if s.dtype == object else 0
+                    empty_cnt = int((s.astype(str).str.strip() == "").sum()) if s.dtype == object else 0
                     missing_cnt = max(null_cnt, 0) + max(empty_cnt, 0)
                     miss_rows.append({
                         "column": col,
@@ -200,7 +175,6 @@ class SQLAgent:
                     "sql_result": {
                         "query": miss_sql,
                         "source_question": question,
-                        "analysis_plan": contract.model_dump(),
                         "columns": miss_cols,
                         "rows": miss_rows,
                         "row_count": len(miss_rows),
@@ -224,14 +198,19 @@ class SQLAgent:
             except Exception as e:
                 logger.warning("Missing value inspection failed: %s", e)
 
-        # Handle unique values in categorical columns accurately
         if re.search(r"\bunique values?\b.*\bcategorical\b|\bcategorical\b.*\bunique\b", q_clean):
             cat_cols = [
                 str(c.get("name"))
                 for c in schema_cols
                 if isinstance(c, dict)
                 and c.get("name")
-                and not any(t in str(c.get("dtype", "")).lower() for t in ("int", "float", "double", "decimal", "numeric", "number"))
+                and (
+                    c.get("semantic_type") == "categorical"
+                    or (
+                        not c.get("semantic_type")
+                        and not any(t in str(c.get("dtype", "")).lower() for t in ("int", "float", "double", "decimal", "numeric", "number", "datetime", "timestamp"))
+                    )
+                )
             ]
             try:
                 if cat_cols:
@@ -240,6 +219,8 @@ class SQLAgent:
                     df_cat = pd.read_sql(sa.text(cat_sql), con=sync_engine)
                     cat_rows = []
                     for col in cat_cols:
+                        if col not in df_cat.columns:
+                            continue
                         s = df_cat[col].dropna()
                         top_vals = ", ".join(str(v) for v in s.value_counts().head(5).index.tolist())
                         cat_rows.append({
@@ -253,7 +234,6 @@ class SQLAgent:
                         "sql_result": {
                             "query": cat_sql,
                             "source_question": question,
-                            "analysis_plan": contract.model_dump(),
                             "columns": out_cols,
                             "rows": cat_rows,
                             "row_count": len(cat_rows),
@@ -277,13 +257,11 @@ class SQLAgent:
             except Exception as e:
                 logger.warning("Categorical unique inspection failed: %s", e)
 
-        # Handle basic/summary/descriptive statistics requests with real computed stats
-        asks_summary_stats = (
-            contract.intent == "SUMMARY"
-            and not contract.group_by
-            and not contract.aggregation
-        ) or bool(re.search(r"\b(?:basic|summary|descriptive)\s+(?:stat(?:istic)?s?|metrics)\b|\bdescribe\s+(?:the\s+)?(?:dataset|data|numerical|numeric|columns)\b|\bsummary\s+of\s+(?:this\s+|the\s+)?dataset\b", q_clean))
-        if asks_summary_stats and not contract.filters:
+        asks_summary_stats = bool(re.search(
+            r"\b(?:basic|summary|descriptive)\s+(?:stat(?:istic)?s?|metrics)\b|\bdescribe\s+(?:the\s+)?(?:dataset|data|numerical|numeric|columns)\b|\bsummary\s+of\s+(?:this\s+|the\s+)?dataset\b",
+            q_clean,
+        ))
+        if asks_summary_stats:
             numeric_cols = [
                 str(c.get("name"))
                 for c in schema_cols
@@ -298,6 +276,8 @@ class SQLAgent:
                     df_num = pd.read_sql(sa.text(stats_sql), con=sync_engine)
                     stat_rows = []
                     for col in numeric_cols:
+                        if col not in df_num.columns:
+                            continue
                         s = pd.to_numeric(df_num[col], errors="coerce").dropna()
                         if s.empty:
                             continue
@@ -319,6 +299,8 @@ class SQLAgent:
                     df_all = pd.read_sql(sa.text(stats_sql), con=sync_engine)
                     stat_rows = []
                     for col in all_cols:
+                        if col not in df_all.columns:
+                            continue
                         s = df_all[col].dropna()
                         top_val = str(s.mode().iloc[0]) if not s.empty else None
                         stat_rows.append({
@@ -334,7 +316,6 @@ class SQLAgent:
                     "sql_result": {
                         "query": stats_sql,
                         "source_question": question,
-                        "analysis_plan": contract.model_dump(),
                         "columns": stat_cols,
                         "rows": stat_rows,
                         "row_count": len(stat_rows),
@@ -356,142 +337,300 @@ class SQLAgent:
                     "agents_used": state.get("agents_used", []) + ["sql_agent"],
                 }
             except Exception as e:
-                logger.warning("Summary statistics computation failed, falling back to contract SQL: %s", e)
+                logger.warning("Summary statistics computation failed, falling back to plan SQL: %s", e)
 
-        # Deterministic Query Generation from validated contract
-        sql_query = self._build_query_from_contract(contract, schema, safe_table)
+        # Step 1: Decompose user message into authoritative QueryPlan (Section 3, 4, 5)
+        plan = query_decomposer.decompose(
+            question=question,
+            schema=schema,
+            dataset_id=dataset_id,
+            query_id=query_id,
+            profile=state.get("dataset_profile"),
+        )
 
-        # Detect questions that need Gemini Text-to-SQL for accurate multi-metric, grouped, or multi-attribute SQL
-        metric_word_hits = len(re.findall(r"\b(?:min(?:imum)?|max(?:imum)?|avg|average|mean|sum|total|median|count)\b", q_clean))
-        asks_multi_metric = metric_word_hits >= 2 or str(contract.aggregation or "").upper() == "MULTIPLE"
-        asks_breakdown = bool(re.search(
-            r"\b(?:by|per|across|compare|comparison|versus|vs\.?|breakdown|each|rank(?:ing|ed)?|partition|top\s+\w+\s+.+\s+in\s+each|delivered and cancelled|cancelled and delivered|male and female|female and male)\b",
-            q_clean,
-        ))
-        asks_multi_attrs = bool(re.search(
-            r"\b(?:retrieve|including|include|with|list|show|find|get|which)\b.*\b(?:top\s+\d+|most expensive|highest|lowest|cheapest|latest|oldest|orders?|records?|customers?|products?)\b|\b(?:including|along with|and)\b.*,",
-            q_clean,
-        ))
-        used_gemini_sql = False
-        if (asks_multi_attrs or asks_multi_metric or asks_breakdown) and contract.answer_type not in ("SUMMARY",):
-            gemini_sql = self._generate_sql_with_gemini(question, schema, safe_table)
-            if gemini_sql:
-                sql_query = gemini_sql
-                used_gemini_sql = True
+        # Check for schema mismatch or unrelated question (Section 12 & 54)
+        if not plan.is_related_to_dataset or plan.final_operation == "UNRELATED":
+            unrelated_msg = plan.unrelated_reason or (
+                "The active dataset does not contain the required fields. Please select the appropriate dataset."
+            )
+            return {
+                "sql_query": "-- Query not related to dataset",
+                "sql_result": {
+                    "query": None,
+                    "columns": [],
+                    "rows": [],
+                    "row_count": 0,
+                    "displayed_row_count": 0,
+                    "message": unrelated_msg,
+                    "response_type": "UNRELATED",
+                },
+                "validated_result": None,
+                "agents_used": state.get("agents_used", []) + ["sql_agent"],
+            }
 
-        # Validate SQL
-        is_valid, error_msg = validate_sql(sql_query)
-        if not is_valid:
-            logger.warning(f"Primary SQL invalid: {error_msg}. Trying Gemini Text-to-SQL fallback.")
-            gemini_sql = self._generate_sql_with_gemini(question, schema, safe_table)
-            if gemini_sql and validate_sql(gemini_sql)[0]:
-                sql_query = gemini_sql
-            else:
-                sql_query = self._build_fallback_query(question, schema, safe_table)
+        # Step 2: Task Coverage Validation (Section 8)
+        is_covered, missing = TaskCoverageValidator.validate_coverage(question, plan, schema)
+        if not is_covered:
+            plan = TaskCoverageValidator.repair_coverage(question, plan, schema, dataset_id, query_id)
 
-        logger.info("========== AI-MADAC DEBUG ==========\nGENERATED SQL:\n%s", sql_query)
+        # Step 3: Build Task Dependency Graph (Section 9)
+        dep_graph = DependencyGraph(plan)
+        waves = dep_graph.get_execution_waves()
 
-        # Execute Query
-        try:
-            escaped_sql = sql_query.replace("%", "%%") if ("%" in sql_query and not re.search(r"%\([a-zA-Z0-9_]+\)s", sql_query)) else sql_query
-            df = pd.read_sql(sa.text(escaped_sql), con=sync_engine)
+        # Step 4: Initialize Isolated Task Result Store (Section 10 & 11)
+        task_store = TaskResultStore(query_id=query_id, dataset_id=dataset_id)
 
-            # Phase 6: Strict Result Validation against Query Contract (skip replacing valid Gemini SQL)
-            if not used_gemini_sql:
-                df, sql_query = self._validate_and_repair_result(df, contract, schema, safe_table, sql_query)
+        # Step 5: SQL Execution Unit Optimizer (Section 2, 5, 24, 25)
+        execution_units = SQLExecutionOptimizer.optimize_plan(plan, safe_table, schema)
+        task_to_unit: dict[str, SQLExecutionUnit] = {}
+        for u in execution_units:
+            for tid in u.task_ids:
+                task_to_unit[tid] = u
 
-            columns = df.columns.tolist()
-            # Clean missing values and deeply convert datetimes/timestamps/decimals to JSON-serializable primitives
-            rows = to_json_safe(df)
+        unit_executed_dfs: dict[str, pd.DataFrame] = {}
+        unit_executed_sqls: dict[str, str] = {}
 
-            # Determine true response_type from the actual returned shape so multi-column/multi-row Gemini results aren't forced into SCALAR
-            actual_response_type = contract.answer_type
-            if len(columns) >= 2 and actual_response_type == "SCALAR":
-                actual_response_type = "GROUPED"
+        # Step 6: Execute tasks wave by wave respecting dependencies
+        for wave in waves:
+            for task_id in wave:
+                task = plan.get_task(task_id)
+                if not task:
+                    continue
 
-            # Extract scalar properties if scalar result
-            scalar_value = None
-            formatted_value = None
-            metric_name = None
+                # Check if task is blocked due to failed upstream dependencies
+                failed_or_blocked = {
+                    tid for tid, tr in task_store.get_all_results().items()
+                    if tr.is_failed_or_blocked()
+                }
+                if dep_graph.is_task_blocked(task_id, failed_or_blocked):
+                    task_store.mark_blocked(task_id, "Upstream task dependency failed.")
+                    continue
 
-            if actual_response_type == "SCALAR" and len(rows) == 1 and len(columns) == 1:
-                col = columns[0]
-                raw_val = rows[0].get(col)
-                scalar_value = to_json_safe(raw_val)
-                metric_name = col.replace("_", " ").title()
-                if isinstance(raw_val, (int, float, Decimal)):
-                    num_val = float(raw_val)
-                    if "revenue" in col.lower() or "price" in col.lower() or "sales" in col.lower():
-                        formatted_value = f"{num_val:,.2f}"
-                    elif isinstance(raw_val, (float, Decimal)):
-                        formatted_value = f"{num_val:,.2f}"
+                # Case A: CALCULATION TASK (Section 32, 33, 34)
+                if task.intent == "CALCULATION" or task.calculation:
+                    calc_task_res = CalculationEngine.compute_from_task_store(task, task_store)
+                    task_store.store_result(calc_task_res)
+                    continue
+
+                # Case B: DERIVED RANKING TASK (Section 19)
+                if task.intent == "RANKING" and task.depends_on:
+                    parent_id = task.depends_on[0]
+                    parent_res = task_store.get_result(parent_id)
+                    if not parent_res or not parent_res.rows:
+                        task_store.mark_blocked(task_id, f"Parent task '{parent_id}' returned no rows.")
+                        continue
+
+                    df_p = pd.DataFrame(parent_res.rows)
+                    target_dim = task.ranking.target_dimension if task.ranking else (task.dimensions[0] if task.dimensions else None)
+                    if not target_dim and df_p.columns.size > 0:
+                        target_dim = df_p.columns[0]
+
+                    metric_col = task.ranking.metric if task.ranking else None
+                    if not metric_col:
+                        metric_candidates = [c for c in df_p.columns if c != target_dim]
+                        metric_col = metric_candidates[0] if metric_candidates else target_dim
+
+                    is_desc = (task.ranking.order.upper() == "DESC") if task.ranking else True
+                    if metric_col in df_p.columns:
+                        df_sorted = df_p.sort_values(by=metric_col, ascending=not is_desc)
                     else:
-                        formatted_value = f"{int(num_val):,}"
-                else:
-                    formatted_value = str(raw_val)
+                        df_sorted = df_p
 
-            # Deterministic calculation layer
-            calc_result_dict = None
-            if contract.calculation:
-                from app.analytics.calculation_engine import CalculationEngine
-                df, calc_res = CalculationEngine.compute_from_dataframe(df, contract.calculation)
-                if calc_res:
-                    calc_result_dict = calc_res.model_dump()
-                    if not calc_res.grouped and calc_res.value is not None:
-                        scalar_value = calc_res.value
-                        formatted_value = calc_res.formatted_value
-                        metric_name = calc_res.label
-                columns = df.columns.tolist()
-                rows = to_json_safe(df)
+                    rank_idx = (task.ranking.limit - 1) if task.ranking and task.ranking.limit > 1 else 0
+                    if rank_idx < len(df_sorted):
+                        selected_row = df_sorted.iloc[rank_idx].to_dict()
+                        entity_val = selected_row.get(target_dim)
+                        val_num = selected_row.get(metric_col)
+                    else:
+                        selected_row = {}
+                        entity_val = "N/A"
+                        val_num = 0
 
-            result_data = {
-                "query": sql_query,
-                "source_question": question,
-                "analysis_plan": contract.model_dump(),
-                "columns": columns,
-                "rows": rows[:1000],
-                "row_count": len(df),
-                "displayed_row_count": len(rows[:1000]),
-                "response_type": actual_response_type,
-                "scalar_value": scalar_value,
-                "formatted_value": formatted_value,
-                "metric_name": metric_name,
-                "calculation_result": calc_result_dict,
-            }
+                    ranking_task_res = TaskResult(
+                        query_id=query_id,
+                        dataset_id=dataset_id,
+                        task_id=task.task_id,
+                        status="SUCCESS",
+                        columns=[str(target_dim), str(metric_col)],
+                        rows=[selected_row] if selected_row else [],
+                        row_count=1 if selected_row else 0,
+                        scalar_value=entity_val,
+                        formatted_value=str(entity_val),
+                        metric_name=f"Top {task.ranking.limit if task.ranking else 1} {target_dim}",
+                        metadata={"ranking": {"entity": entity_val, "value": val_num, "rank": rank_idx + 1}},
+                    )
+                    task_store.store_result(ranking_task_res)
+                    continue
 
-            validated_result = {
-                "question_id": query_id,
-                "dataset_id": dataset_id,
-                "operation": contract.intent,
-                "columns_used": columns,
-                "filters": [f.model_dump() for f in contract.filters],
-                "group_by": contract.group_by,
-                "result": rows[:1000],
-                "row_count": len(df),
-                "validated": True,
-                "query": sql_query,
-                "response_type": actual_response_type,
-                "scalar_value": scalar_value,
-                "formatted_value": formatted_value,
-                "metric_name": metric_name,
-                "calculation_result": calc_result_dict,
-            }
+                # Case C: COMPARISON TASK (Section 18)
+                if task.intent == "COMPARISON" and task.comparison:
+                    left_tid = task.comparison.metric_a_task_id or (task.depends_on[0] if len(task.depends_on) > 0 else None)
+                    right_tid = task.comparison.metric_b_task_id or (task.depends_on[1] if len(task.depends_on) > 1 else None)
+                    res_left = task_store.get_result(left_tid) if left_tid else None
+                    res_right = task_store.get_result(right_tid) if right_tid else None
 
-            return {
-                "sql_query": sql_query,
-                "sql_result": result_data,
-                "validated_result": validated_result,
-                "agents_used": state.get("agents_used", []) + ["sql_agent"],
-            }
+                    if not res_left or not res_right or not res_left.is_success() or not res_right.is_success():
+                        task_store.mark_blocked(task_id, "Comparison operands did not succeed.")
+                        continue
 
-        except Exception as e:
-            logger.error(f"SQL execution error for '{sql_query}': {e}", exc_info=True)
-            return {
-                "sql_query": sql_query,
-                "sql_result": None,
-                "errors": state.get("errors", []) + [f"SQL Execution Error: {str(e)}"],
-                "agents_used": state.get("agents_used", []) + ["sql_agent"],
-            }
+                    val_l = res_left.scalar_value or 0.0
+                    val_r = res_right.scalar_value or 0.0
+                    diff = round(float(val_l) - float(val_r), 2)
+                    comp_task_res = TaskResult(
+                        query_id=query_id,
+                        dataset_id=dataset_id,
+                        task_id=task.task_id,
+                        status="SUCCESS",
+                        columns=["comparison_difference"],
+                        rows=[{"comparison_difference": diff}],
+                        row_count=1,
+                        scalar_value=diff,
+                        formatted_value=f"{diff:,.2f}",
+                        metric_name="Group Comparison Difference",
+                        metadata={
+                            "comparison": {
+                                "left_task": left_tid,
+                                "left_value": val_l,
+                                "right_task": right_tid,
+                                "right_value": val_r,
+                                "difference": diff,
+                            }
+                        },
+                    )
+                    task_store.store_result(comp_task_res)
+                    continue
+
+                # Case D: STANDARD SQL TASK (AGGREGATION, DATA_RETRIEVAL, DISTRIBUTION, RELATIONSHIP)
+                # Check if task is mapped to a combined multi-metric execution unit
+                assigned_unit = task_to_unit.get(task_id)
+                if assigned_unit and len(assigned_unit.task_ids) > 1 and assigned_unit.sql_type == "SQL_QUERY":
+                    u_id = assigned_unit.unit_id
+                    if u_id not in unit_executed_dfs:
+                        # Generate unit SQL
+                        unit_sql = sql_generator.generate_sql_for_unit(assigned_unit, schema, safe_table)
+                        df_u, final_unit_sql, err = sql_repair_loop.execute_with_repair(
+                            unit_sql, task, schema, safe_table, question
+                        )
+                        if err or df_u is None:
+                            task_store.store_result(TaskResult(
+                                query_id=query_id,
+                                dataset_id=dataset_id,
+                                task_id=task_id,
+                                status="FAILED",
+                                sql=unit_sql,
+                                error=err or "Execution unit failed.",
+                            ))
+                            continue
+                        unit_executed_dfs[u_id] = df_u
+                        unit_executed_sqls[u_id] = final_unit_sql
+                    else:
+                        df_u = unit_executed_dfs[u_id]
+                        final_unit_sql = unit_executed_sqls[u_id]
+
+                    # Extract task's columns and rows
+                    meas_info = next((m for m in assigned_unit.measures if m["task_id"] == task_id), None)
+                    meas_alias = meas_info.get("alias") if meas_info else None
+                    group_cols = [c for c in assigned_unit.group_by if c in df_u.columns]
+
+                    task_cols = list(group_cols)
+                    if meas_alias and meas_alias in df_u.columns:
+                        task_cols.append(meas_alias)
+                    elif df_u.columns.size > len(group_cols):
+                        other_cols = [c for c in df_u.columns if c not in group_cols]
+                        if other_cols:
+                            task_cols.append(other_cols[0])
+
+                    df_task = df_u[task_cols] if task_cols else df_u
+                    rows_task = to_json_safe(df_task)
+                    scalar_v = None
+                    formatted_v = None
+                    if task.answer_type == "SCALAR" and len(rows_task) >= 1 and len(df_task.columns) >= 1:
+                        c_first = df_task.columns[0]
+                        raw_v = rows_task[0].get(c_first)
+                        scalar_v = raw_v
+                        formatted_v = f"{float(raw_v):,.2f}" if isinstance(raw_v, (int, float, Decimal)) else str(raw_v)
+
+                    task_store.store_result(TaskResult(
+                        query_id=query_id,
+                        dataset_id=dataset_id,
+                        task_id=task_id,
+                        status="SUCCESS",
+                        sql=final_unit_sql,
+                        columns=list(df_task.columns),
+                        rows=rows_task,
+                        row_count=len(df_task),
+                        scalar_value=scalar_v,
+                        formatted_value=formatted_v,
+                        metric_name=task.measure or (meas_alias.replace("_", " ").title() if meas_alias else None),
+                    ))
+                    continue
+
+                # Single execution unit task
+                contract = task.to_query_contract(query_id, dataset_id, question)
+                initial_sql = self._build_query_from_contract(contract, schema, safe_table)
+                df_task, executed_sql, error = sql_repair_loop.execute_with_repair(
+                    initial_sql, task, schema, safe_table, question
+                )
+
+                if error or df_task is None:
+                    task_store.store_result(TaskResult(
+                        query_id=query_id,
+                        dataset_id=dataset_id,
+                        task_id=task_id,
+                        status="FAILED",
+                        sql=initial_sql,
+                        error=error or "Task query failed.",
+                    ))
+                    continue
+
+                rows_task = to_json_safe(df_task)
+                scalar_v = None
+                formatted_v = None
+                metric_n = task.measure or (df_task.columns[0].replace("_", " ").title() if df_task.columns.size else None)
+
+                if task.answer_type == "SCALAR" and len(rows_task) >= 1 and len(df_task.columns) >= 1:
+                    c_first = df_task.columns[0]
+                    raw_v = rows_task[0].get(c_first)
+                    scalar_v = raw_v
+                    if isinstance(raw_v, (int, float, Decimal)):
+                        formatted_v = f"{float(raw_v):,.2f}"
+                    else:
+                        formatted_v = str(raw_v)
+
+                task_store.store_result(TaskResult(
+                    query_id=query_id,
+                    dataset_id=dataset_id,
+                    task_id=task_id,
+                    status="SUCCESS",
+                    sql=executed_sql,
+                    columns=list(df_task.columns),
+                    rows=rows_task,
+                    row_count=len(df_task),
+                    scalar_value=scalar_v,
+                    formatted_value=formatted_v,
+                    metric_name=metric_n,
+                ))
+
+        # Step 7: Final Result Reconciliation (Section 62)
+        reconciled = FinalResultReconciler.reconcile(plan, task_store, question, safe_table)
+
+        # Collect any execution errors
+        failed_tasks = [t for t in task_store.get_all_results().values() if t.is_failed_or_blocked()]
+        errors = [f"Task {t.task_id} failed: {t.error}" for t in failed_tasks if t.error]
+
+        # Primary QueryContract for visualization and state compatibility
+        primary_contract = plan.tasks[0].to_query_contract(query_id, dataset_id, question)
+        contract_dict = primary_contract.model_dump()
+
+        return {
+            "sql_query": reconciled["sql_query"],
+            "sql_result": reconciled["sql_result"],
+            "validated_result": reconciled["validated_result"],
+            "query_contract": contract_dict,
+            "analysis_spec": contract_dict,
+            "errors": state.get("errors", []) + errors,
+            "agents_used": state.get("agents_used", []) + ["sql_agent"],
+        }
 
     def _generate_sql_with_gemini(
         self,
@@ -972,6 +1111,319 @@ class SQLAgent:
         """Create valid clean SQL identifier alias."""
         clean = re.sub(r"[^a-zA-Z0-9_]", "_", alias.lower().strip())
         return re.sub(r"_+", "_", clean).strip("_")
+
+    @staticmethod
+    def _build_heuristic_query(question: str, schema: dict, table_name: str, structured_intent: dict | None = None) -> str:
+        """Create a useful, safe query when an LLM provider is unavailable."""
+        q = question.lower()
+        columns = schema.get("columns", [])
+        names = [str(column.get("name", "")) for column in columns]
+
+        structured_intent = structured_intent or SQLAgent._parse_intent(question, schema)
+
+        def quoted(name: str) -> str:
+            return '"' + name.replace('"', '""') + '"'
+
+        def matches_question(name: str) -> bool:
+            normalized = name.lower().replace("_", " ")
+            plural = name.lower()[:-1] + "ies" if name.lower().endswith("y") else name.lower() + "s"
+            return name.lower() in q or normalized in q or plural in q
+
+        def asks_for_count() -> bool:
+            return bool(re.search(r"\b(?:how many|number of|count)\b", q))
+
+        target = structured_intent.get("target_column")
+        operation = structured_intent.get("operation")
+        filters = SQLAgent._infer_filters(question, names)
+        where_parts = []
+        for column, value in filters.items():
+            where_parts.append(f"{quoted(column)} = '{value.replace(chr(39), chr(39) * 2)}'")
+        where_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
+        non_null = f"{quoted(target)} IS NOT NULL" if target else ""
+        group_where = f" WHERE {non_null}" if non_null else ""
+        if where_parts and non_null:
+            group_where = f" WHERE {' AND '.join(where_parts + [non_null])}"
+
+        if operation == "PERCENTAGE" and target:
+            return (
+                f"SELECT {quoted(target)}, COUNT(*) AS investor_count, "
+                f"ROUND(100.0 * COUNT(*) / SUM(COUNT(*)) OVER (), 2) AS percentage "
+                f"FROM {quoted(table_name)}{group_where} GROUP BY {quoted(target)} "
+                f"ORDER BY investor_count DESC"
+            )
+
+        avenue = next((name for name in names if name.lower() == "avenue"), None)
+        objective = next((name for name in names if name.lower() == "objective"), None)
+        expect = next((name for name in names if name.lower() in {"expect", "expected_return", "expected return"}), None)
+        range_match = re.search(r"(\d+)\s*[-–—]\s*(\d+)\s*%", question)
+        asks_avenue = "avenue" in q
+        asks_objective = "objective" in q
+        if operation == "FREQUENCY" and asks_avenue and asks_objective and avenue and objective:
+            clauses = [f"{quoted(avenue)} IS NOT NULL", f"{quoted(objective)} IS NOT NULL"]
+            if expect and range_match:
+                low, high = range_match.groups()
+                expect_dtype = next((str(c.get("dtype", "")).lower() for c in columns if c.get("name") == expect), "")
+                if expect_dtype in {"int", "int64", "float", "float64", "integer", "number"}:
+                    clauses.append(f"{quoted(expect)} BETWEEN {low} AND {high}")
+                else:
+                    clauses.append(f"{quoted(expect)} = '{low}-{high}%'")
+            return (
+                f"SELECT {quoted(avenue)}, {quoted(objective)}, COUNT(*) AS investor_count "
+                f"FROM {quoted(table_name)} WHERE {' AND '.join(clauses)} "
+                f"GROUP BY {quoted(avenue)}, {quoted(objective)} ORDER BY investor_count DESC"
+            )
+        asks_visual = bool(re.search(r"\b(?:chart|plot|graph|visualize|pie|bar|bargraph|distribution|histogram)\b", q))
+        numeric_metric_requested = any(word in q for word in (
+            "total", "sum", "average", "mean", "highest", "lowest", "largest", "smallest",
+            "commitment", "revenue", "funding", "amount", "value", "price", "sales", "cost"
+        ))
+        is_numeric_aggregation = (
+            numeric_metric_requested
+            or (structured_intent and structured_intent.get("aggregation") in {"SUM", "AVG"})
+        )
+        if asks_visual and target and not is_numeric_aggregation:
+            limit = " LIMIT 1" if any(phrase in q for phrase in ("most popular", "most common", "least popular", "least common")) else ""
+            return (
+                f"SELECT {quoted(target)}, COUNT(*) AS investor_count FROM {quoted(table_name)}"
+                f"{group_where} GROUP BY {quoted(target)} ORDER BY investor_count DESC{limit}"
+            )
+        if operation == "AGGREGATE" and asks_for_count() and target and not structured_intent.get("group_by_needed") and ("unique" in q or not filters):
+            return f"SELECT COUNT(DISTINCT {quoted(target)}) AS {target}_count FROM {quoted(table_name)}{where_sql}"
+        if operation == "FREQUENCY" and target:
+            limit = " LIMIT 1" if any(phrase in q for phrase in ("most popular", "most common", "least popular", "least common")) else ""
+            return (
+                f"SELECT {quoted(target)}, COUNT(*) AS investor_count FROM {quoted(table_name)}"
+                f"{group_where} GROUP BY {quoted(target)} ORDER BY investor_count DESC{limit}"
+            )
+        if operation == "RANK":
+            measure = next((name for name in names if str(name).lower().replace("_", " ") in q), None)
+            numeric_matches = [name for name in names if any(token in name.lower() for token in ("amount", "sales", "value", "commitment", "revenue", "price"))]
+            measure = numeric_matches[0] if numeric_matches else measure
+            if measure:
+                order = "ASC" if any(word in q for word in ("bottom", "lowest", "least")) else "DESC"
+                limit_match = re.search(r"\b(?:top|bottom)\s+(\d+)", q)
+                limit = f" LIMIT {limit_match.group(1)}" if limit_match else " LIMIT 10"
+                if "project" in q:
+                    project_column = next((name for name in names if "project" in name.lower()), None)
+                    if project_column:
+                        return (f"SELECT {quoted(project_column)}, {quoted(measure)} FROM {quoted(table_name)} "
+                                f"WHERE {quoted(project_column)} IS NOT NULL AND {quoted(measure)} IS NOT NULL "
+                                f"ORDER BY {quoted(measure)} {order}{limit}")
+                return f"SELECT * FROM {quoted(table_name)} WHERE {quoted(measure)} IS NOT NULL ORDER BY {quoted(measure)} {order}{limit}"
+        if operation == "AGGREGATE" and structured_intent.get("aggregation") in {"SUM", "AVG"} and target:
+            measure = next((name for name in names if any(token in name.lower() for token in ("amount", "sales", "value", "commitment", "revenue", "price"))), None)
+            function = structured_intent["aggregation"]
+            alias = ("total" if function == "SUM" else "average") + "_" + (measure or "value")
+            if measure:
+                limit_match = re.search(r"\b(?:top|bottom)\s+(\d+)", q)
+                limit = f" LIMIT {limit_match.group(1)}" if limit_match else ""
+                return (f"SELECT {quoted(target)}, {function}({quoted(measure)}) AS {quoted(alias)} FROM {quoted(table_name)} "
+                        f"WHERE {quoted(target)} IS NOT NULL AND {quoted(measure)} IS NOT NULL GROUP BY {quoted(target)} ORDER BY {quoted(alias)} DESC{limit}")
+        if operation == "AGGREGATE" and asks_for_count() and not target:
+            return f"SELECT COUNT(*) AS total_rows FROM {quoted(table_name)}{where_sql}"
+        if operation == "AGGREGATE" and asks_for_count() and target and not structured_intent.get("group_by_needed"):
+            return f"SELECT COUNT(*) AS investor_count FROM {quoted(table_name)}{where_sql}"
+        if operation == "AGGREGATE" and target and structured_intent.get("group_by_needed"):
+            return (
+                f"SELECT {quoted(target)}, COUNT(*) AS investor_count FROM {quoted(table_name)}"
+                f"{group_where} GROUP BY {quoted(target)} ORDER BY investor_count DESC"
+            )
+
+        categories = [
+            name for name in names
+            if any(token in name.lower() for token in ("country", "sector", "status", "type", "category", "source", "region", "project", "year", "date"))
+        ]
+        numeric = [
+            str(column.get("name", "")) for column in columns
+            if str(column.get("dtype", "")).lower() in {"int", "int64", "integer", "float", "float64", "double", "number"}
+            or any(token in str(column.get("name", "")).lower() for token in ("amount", "commitment", "revenue", "profit", "value", "cost", "price", "capital"))
+        ]
+
+        requested_categories = [
+            name for name in categories
+            if matches_question(name) or any(token in q for token in name.lower().split("_") if len(token) > 2)
+        ]
+        category = requested_categories[0] if requested_categories else (categories[0] if categories else None)
+        requested_numeric = [
+            name for name in numeric
+            if matches_question(name) or any(token in q for token in name.lower().split("_") if len(token) > 2)
+        ]
+        measure = requested_numeric[0] if requested_numeric else (numeric[0] if numeric else None)
+
+        if asks_for_count() and requested_categories:
+            selected = requested_categories[0]
+            return f"SELECT COUNT(DISTINCT {quoted(selected)}) AS {selected}_count FROM {quoted(table_name)}"
+
+        numeric_metric_requested = any(word in q for word in (
+            "total", "sum", "average", "mean", "highest", "lowest", "largest", "smallest",
+            "commitment", "revenue", "funding", "amount", "value",
+        ))
+
+        if category and "project" in category.lower() and requested_categories and measure and any(word in q for word in ("top", "bottom")):
+            order = "ASC" if "bottom" in q else "DESC"
+            top_match = re.search(r"\b(?:top|bottom)\s+(\d+)", q)
+            limit = f" LIMIT {top_match.group(1)}" if top_match else " LIMIT 10"
+            return f"SELECT {quoted(category)}, {quoted(measure)} FROM {quoted(table_name)} WHERE {quoted(category)} IS NOT NULL AND {quoted(measure)} IS NOT NULL ORDER BY {quoted(measure)} {order}{limit}"
+
+        if requested_categories and category and measure and any(word in q for word in ("by ", "each ", "per ", "highest", "lowest", "top", "bottom", "compare")) and numeric_metric_requested:
+            if any(word in q for word in ("average", "mean")):
+                function, alias_prefix = "AVG", "average"
+            elif any(word in q for word in ("highest", "largest")):
+                function, alias_prefix = "MAX", "maximum"
+            elif any(word in q for word in ("lowest", "smallest")):
+                function, alias_prefix = "MIN", "minimum"
+            else:
+                function, alias_prefix = "SUM", "total"
+            alias = f"{alias_prefix}_{measure}"
+            order = "ASC" if any(word in q for word in ("lowest", "smallest", "bottom")) else "DESC"
+            top_match = re.search(r"\b(?:top|bottom)\s+(\d+)", q)
+            limit = f" LIMIT {top_match.group(1)}" if top_match else (" LIMIT 10" if any(word in q for word in ("top", "bottom")) else "")
+            return (
+                f"SELECT {quoted(category)}, {function}({quoted(measure)}) AS {quoted(alias)} "
+                f"FROM {quoted(table_name)} WHERE {quoted(category)} IS NOT NULL "
+                f"AND {quoted(measure)} IS NOT NULL GROUP BY {quoted(category)} "
+                f"ORDER BY {quoted(alias)} {order}{limit}"
+            )
+
+        if category and not numeric_metric_requested and any(word in q for word in ("chart", "plot", "graph", "visualize", "distribution")):
+            return (
+                f"SELECT {quoted(category)}, COUNT(*) AS project_count FROM {quoted(table_name)} "
+                f"WHERE {quoted(category)} IS NOT NULL GROUP BY {quoted(category)} ORDER BY project_count DESC"
+            )
+
+        if measure and any(word in q for word in ("total", "sum", "average", "mean", "highest", "largest", "lowest", "smallest")):
+            if any(word in q for word in ("average", "mean")):
+                function, alias = "AVG", "average"
+            elif any(word in q for word in ("highest", "largest")):
+                function, alias = "MAX", "maximum"
+            elif any(word in q for word in ("lowest", "smallest")):
+                function, alias = "MIN", "minimum"
+            else:
+                function, alias = "SUM", "total"
+            return f"SELECT {function}({quoted(measure)}) AS {quoted(alias + '_' + measure)} FROM {quoted(table_name)} WHERE {quoted(measure)} IS NOT NULL"
+
+        if category and (asks_for_count() or "breakdown" in q):
+            return (
+                f"SELECT {quoted(category)}, COUNT(*) AS project_count FROM {quoted(table_name)} "
+                f"WHERE {quoted(category)} IS NOT NULL GROUP BY {quoted(category)} ORDER BY project_count DESC"
+            )
+
+        return f'SELECT * FROM "{safe_table}" LIMIT 50'
+
+    @staticmethod
+    def _parse_intent(question: str, schema: dict) -> dict[str, Any]:
+        """Local counterpart for direct SQL-agent calls outside the graph."""
+        q = question.lower()
+        names = [str(c.get("name", "")) for c in schema.get("columns", [])]
+        def score(name: str) -> int:
+            words = name.lower().replace("_", " ")
+            singular = words[:-1] if words.endswith("s") else words
+            plural = words[:-1] + "ies" if words.endswith("y") else words + "s"
+            if words in q or singular in q or plural in q:
+                return 100 + len(words)
+            return sum(1 for part in words.split() if part not in {"id", "of"} and part in q)
+        candidates = sorted(((score(name), name) for name in names), reverse=True)
+        percentage = any(word in q for word in ("percentage", "percent", "proportion", "share"))
+        frequency = any(word in q for word in ("most popular", "most common", "for each", "each ", "frequency"))
+        count = bool(re.search(r"\b(?:how many|count|number of)\b", q))
+        rank = bool(re.search(r"\b(?:top|bottom|highest|lowest)\b", q))
+        requested_aggregate = "AVG" if any(word in q for word in ("average", "mean")) else "SUM" if any(word in q for word in ("total", "sum")) else None
+        numeric_names = {
+            str(c.get("name", "")) for c in schema.get("columns", [])
+            if str(c.get("dtype", "")).lower() in {"int", "int64", "integer", "float", "float64", "double", "number"}
+        }
+        dimension_candidates = [(value, name) for value, name in candidates if name not in numeric_names]
+        target = (dimension_candidates[0][1] if requested_aggregate and dimension_candidates and dimension_candidates[0][0]
+                  else candidates[0][1] if candidates and candidates[0][0] else None)
+        avenue_column = next((name for name in names if name.lower() == "avenue"), None)
+        if "avenue" in q and avenue_column:
+            target = avenue_column
+        entity_rank = bool(re.search(r"\b(?:transaction|record|project)s?\b", q))
+        grouped = bool(target and (frequency or percentage or requested_aggregate or (rank and not entity_rank) or "each" in q))
+        return {
+            "operation": "PERCENTAGE" if percentage else "FREQUENCY" if frequency else "RANK" if rank and not requested_aggregate else "AGGREGATE" if count or requested_aggregate else "RETRIEVE",
+            "target_column": target,
+            "group_by_needed": grouped,
+            "aggregation": requested_aggregate or ("COUNT" if count else None),
+        }
+
+    @staticmethod
+    def _infer_filters(question: str, column_names: list[str]) -> dict[str, str]:
+        """Recognize explicitly named categorical values for safe count filters."""
+        q = question.lower()
+        aliases = {name.lower().replace("_", " "): name for name in column_names}
+        filters: dict[str, str] = {}
+        has_male = bool(re.search(r"\bmales?\b", q))
+        has_female = bool(re.search(r"\bfemales?\b", q))
+        if has_female and has_male:
+            pass
+        elif has_female and "gender" in aliases:
+            filters[aliases["gender"]] = "Female"
+        elif has_male and "gender" in aliases:
+            filters[aliases["gender"]] = "Male"
+        objective = aliases.get("objective")
+        if objective:
+            for value in ("Wealth Creation", "Capital Preservation", "Growth", "Income"):
+                if value.lower() in q:
+                    filters[objective] = value
+                    break
+        expect = next((name for name in column_names if name.lower() in {"expect", "expected_return"}), None)
+        range_match = re.search(r"(\d+)\s*[-–—]\s*(\d+)\s*%", question)
+        if expect and range_match:
+            filters[expect] = f"{range_match.group(1)}-{range_match.group(2)}%"
+        return filters
+
+    @staticmethod
+    def _requires_metric_guardrail(question: str) -> bool:
+        """Return true when a wrong aggregation would change the answer's meaning."""
+        return bool(re.search(
+            r"\b(?:total|sum|average|mean|highest|lowest|largest|smallest|count|how many|number of|commitment|funding|revenue|amount)\b",
+            question.lower(),
+        ))
+
+    @staticmethod
+    def _unsupported_metric_message(question: str, schema: dict) -> str | None:
+        """Prevent a made-up financial metric from being answered with another column."""
+        q = question.lower()
+        column_text = " ".join(str(column.get("name", "")).lower().replace("_", " ") for column in schema.get("columns", []))
+        requested = {
+            "profit": ("profit",),
+            "market capitalization": ("market capitalization", "market cap"),
+            "market cap": ("market capitalization", "market cap"),
+        }
+        for label, terms in requested.items():
+            if label in q and not any(term in column_text for term in terms):
+                return f"This dataset does not contain a '{label}' column, so it cannot calculate that value."
+        return None
+
+    @staticmethod
+    def _result_answers_intent(columns: list[str], structured_intent: dict[str, Any]) -> bool:
+        """Reject result shapes that cannot answer a structured aggregation."""
+        operation = structured_intent.get("operation")
+        target = structured_intent.get("target_column")
+        cols_lower = [c.lower() for c in columns]
+        target_lower = target.lower() if target else None
+
+        if operation in {"FREQUENCY", "PERCENTAGE"}:
+            if target_lower and target_lower in cols_lower and len(columns) == 1:
+                return True
+            return bool(
+                target_lower and target_lower in cols_lower and (
+                    any("count" in c or "percentage" in c or c in ("investor_count", "count") for c in cols_lower)
+                    or len(columns) >= 2
+                )
+            )
+        if operation == "AGGREGATE":
+            if structured_intent.get("group_by_needed"):
+                return bool(target_lower and target_lower in cols_lower and (len(columns) >= 2 or any("count" in c or "total" in c for c in cols_lower)))
+            return (
+                "investor_count" in cols_lower
+                or "total_rows" in cols_lower
+                or any("count" in c or "total" in c for c in cols_lower)
+                or bool(target_lower and target_lower in cols_lower)
+                or len(columns) == 1
+            )
+        return True
 
 
 # Singleton instance

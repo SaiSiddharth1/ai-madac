@@ -4,7 +4,7 @@ Handles automatic profiling, statistical analysis, data quality checks, EDA, and
 """
 
 import logging
-from typing import Any
+from typing import Any, Optional
 
 import numpy as np
 import pandas as pd
@@ -189,9 +189,15 @@ class DataAnalystAgent:
             "causation_warning": "Observational group differences or correlations MUST NOT be interpreted as causation.",
         }
 
-    def profile_dataset(self, table_name: str) -> dict[str, Any]:
+    def profile_dataset(
+        self,
+        table_name: str,
+        schema_info: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
         """
-        Generate a comprehensive statistical profile of a dataset table in PostgreSQL.
+        Generate a comprehensive statistical profile of a dataset table.
+        Uses schema_info (when provided) to preserve detected datetime/boolean/text types
+        even when SQLite stores them as text/integer.
         """
         safe_table = sanitize_table_name(table_name)
 
@@ -204,12 +210,51 @@ class DataAnalystAgent:
 
         total_rows = len(df)
         total_cols = len(df.columns)
-        duplicate_rows = int(df.duplicated().sum())
+        duplicate_rows = int(df.duplicated().sum()) if total_rows > 0 else 0
         memory_mb = round(float(df.memory_usage(deep=True).sum()) / (1024 * 1024), 3)
 
-        numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
-        categorical_cols = df.select_dtypes(include=["object", "category", "bool"]).columns.tolist()
-        datetime_cols = df.select_dtypes(include=["datetime", "datetimetz"]).columns.tolist()
+        schema_type_map: dict[str, str] = {}
+        if isinstance(schema_info, dict):
+            for c in schema_info.get("columns", []):
+                if isinstance(c, dict) and c.get("name"):
+                    sem = c.get("semantic_type")
+                    if sem:
+                        schema_type_map[c["name"]] = str(sem)
+                    else:
+                        dt = str(c.get("dtype", "")).lower()
+                        if "datetime" in dt or "timestamp" in dt:
+                            schema_type_map[c["name"]] = "datetime"
+                        elif "bool" in dt:
+                            schema_type_map[c["name"]] = "boolean"
+
+        numeric_cols: list[str] = []
+        categorical_cols: list[str] = []
+        datetime_cols: list[str] = []
+        text_cols: list[str] = []
+
+        for col in df.columns:
+            sem = schema_type_map.get(col)
+            if sem == "datetime" or pd.api.types.is_datetime64_any_dtype(df[col]):
+                datetime_cols.append(col)
+            elif sem == "numeric" or (sem is None and pd.api.types.is_numeric_dtype(df[col]) and not pd.api.types.is_bool_dtype(df[col])):
+                if pd.api.types.is_numeric_dtype(df[col]):
+                    numeric_cols.append(col)
+                else:
+                    categorical_cols.append(col)
+            elif sem == "text":
+                text_cols.append(col)
+            elif sem in ("categorical", "boolean") or pd.api.types.is_bool_dtype(df[col]):
+                categorical_cols.append(col)
+            else:
+                non_null = df[col].dropna()
+                if not non_null.empty:
+                    str_vals = non_null.astype(str).str.strip()
+                    n_unique = int(str_vals.nunique())
+                    avg_len = float(str_vals.str.len().mean())
+                    if avg_len > 40 or (n_unique > 50 and (n_unique / len(str_vals)) > 0.7 and avg_len > 15):
+                        text_cols.append(col)
+                        continue
+                categorical_cols.append(col)
 
         missing_summary = {}
         for col in df.columns:
@@ -217,7 +262,7 @@ class DataAnalystAgent:
             if null_count > 0:
                 missing_summary[col] = {
                     "count": null_count,
-                    "percentage": round((null_count / total_rows) * 100, 2),
+                    "percentage": round((null_count / total_rows) * 100, 2) if total_rows > 0 else 0.0,
                 }
 
         numeric_stats = {}
@@ -225,16 +270,17 @@ class DataAnalystAgent:
             desc = df[numeric_cols].describe().T
             for col in numeric_cols:
                 row = desc.loc[col]
+                skew_val = df[col].skew() if not df[col].isnull().all() else None
                 numeric_stats[col] = {
                     "count": int(row["count"]),
-                    "mean": round(float(row["mean"]), 3) if not np.isnan(row["mean"]) else None,
-                    "std": round(float(row["std"]), 3) if not np.isnan(row["std"]) else None,
-                    "min": round(float(row["min"]), 3) if not np.isnan(row["min"]) else None,
-                    "q25": round(float(row["25%"]), 3) if not np.isnan(row["25%"]) else None,
-                    "median": round(float(row["50%"]), 3) if not np.isnan(row["50%"]) else None,
-                    "q75": round(float(row["75%"]), 3) if not np.isnan(row["75%"]) else None,
-                    "max": round(float(row["max"]), 3) if not np.isnan(row["max"]) else None,
-                    "skewness": round(float(df[col].skew()), 3) if not df[col].isnull().all() else None,
+                    "mean": round(float(row["mean"]), 3) if not pd.isna(row["mean"]) else None,
+                    "std": round(float(row["std"]), 3) if not pd.isna(row["std"]) else None,
+                    "min": round(float(row["min"]), 3) if not pd.isna(row["min"]) else None,
+                    "q25": round(float(row["25%"]), 3) if not pd.isna(row["25%"]) else None,
+                    "median": round(float(row["50%"]), 3) if not pd.isna(row["50%"]) else None,
+                    "q75": round(float(row["75%"]), 3) if not pd.isna(row["75%"]) else None,
+                    "max": round(float(row["max"]), 3) if not pd.isna(row["max"]) else None,
+                    "skewness": round(float(skew_val), 3) if skew_val is not None and not pd.isna(skew_val) else None,
                 }
 
         categorical_stats = {}
@@ -246,7 +292,7 @@ class DataAnalystAgent:
             categorical_stats[col] = {
                 "unique_count": int(df[col].nunique(dropna=True)),
                 "top_value": top_val,
-                "top_freq": int(df[col].value_counts().iloc[0]) if not df[col].empty else 0,
+                "top_freq": int(df[col].value_counts().iloc[0]) if not df[col].empty and not df[col].value_counts().empty else 0,
                 "value_counts": formatted_counts,
             }
 
@@ -287,11 +333,13 @@ class DataAnalystAgent:
                 "numeric_columns_count": len(numeric_cols),
                 "categorical_columns_count": len(categorical_cols),
                 "datetime_columns_count": len(datetime_cols),
+                "text_columns_count": len(text_cols),
             },
             "column_types": {
                 "numeric": numeric_cols,
                 "categorical": categorical_cols,
                 "datetime": datetime_cols,
+                "text": text_cols,
             },
             "missing_summary": missing_summary,
             "numeric_stats": numeric_stats,

@@ -283,3 +283,142 @@ class CalculationEngine:
         )
 
         return df_out, calc_res
+
+    @classmethod
+    def compute_from_task_store(
+        cls,
+        task: Any,
+        task_store: Any,
+    ) -> Any:
+        """
+        Execute deterministic calculation referencing task IDs in TaskResultStore.
+        Strictly enforces Section 33 & 34:
+        - Check dependency status
+        - Check operands exist & succeeded
+        - If any dependency failed, mark task BLOCKED
+        - Zero division & finite protections
+        - Never return fake zero
+        """
+        from app.agents.sql.task_result_store import TaskResult
+        calc_dict = task.calculation or {}
+        op = (calc_dict.get("operator") or "SUBTRACT").upper()
+
+        # Identify operand task IDs
+        left_id = calc_dict.get("left_operand")
+        right_id = calc_dict.get("right_operand")
+        operands = calc_dict.get("operands") or []
+
+        if not left_id and len(operands) >= 1:
+            left_id = operands[0] if isinstance(operands[0], str) else operands[0].get("name")
+        if not right_id and len(operands) >= 2:
+            right_id = operands[1] if isinstance(operands[1], str) else operands[1].get("name")
+
+        if not left_id or not right_id:
+            deps = list(task.depends_on)
+            if len(deps) >= 2:
+                left_id, right_id = deps[0], deps[1]
+
+        if not left_id or not right_id:
+            return TaskResult(
+                query_id=task_store.query_id,
+                dataset_id=task_store.dataset_id,
+                task_id=task.task_id,
+                status="FAILED",
+                error=f"Calculation task {task.task_id} requires left and right operand task IDs.",
+            )
+
+        res_a = task_store.get_result(left_id)
+        res_b = task_store.get_result(right_id)
+
+        # 1. Dependency Existence Check
+        if not res_a:
+            return TaskResult(
+                query_id=task_store.query_id,
+                dataset_id=task_store.dataset_id,
+                task_id=task.task_id,
+                status="BLOCKED",
+                error=f"Dependency task '{left_id}' not found in task store.",
+            )
+        if not res_b:
+            return TaskResult(
+                query_id=task_store.query_id,
+                dataset_id=task_store.dataset_id,
+                task_id=task.task_id,
+                status="BLOCKED",
+                error=f"Dependency task '{right_id}' not found in task store.",
+            )
+
+        # 2. Dependency Success Check (Section 34 Rule: If T2 fails, T3 = BLOCKED)
+        if not res_a.is_success():
+            return TaskResult(
+                query_id=task_store.query_id,
+                dataset_id=task_store.dataset_id,
+                task_id=task.task_id,
+                status="BLOCKED",
+                error=f"Blocked: Operand task '{left_id}' did not succeed (status={res_a.status}).",
+            )
+        if not res_b.is_success():
+            return TaskResult(
+                query_id=task_store.query_id,
+                dataset_id=task_store.dataset_id,
+                task_id=task.task_id,
+                status="BLOCKED",
+                error=f"Blocked: Operand task '{right_id}' did not succeed (status={res_b.status}).",
+            )
+
+        # 3. Extract scalar values
+        val_a = res_a.scalar_value
+        val_b = res_b.scalar_value
+
+        # If scalar_value wasn't set, try to extract from first row
+        if val_a is None and res_a.rows:
+            first_row = res_a.rows[0]
+            val_a = next((v for k, v in first_row.items() if isinstance(v, (int, float, Decimal))), None)
+        if val_b is None and res_b.rows:
+            first_row = res_b.rows[0]
+            val_b = next((v for k, v in first_row.items() if isinstance(v, (int, float, Decimal))), None)
+
+        # Section 35: No fake zero
+        if val_a is None or val_b is None:
+            return TaskResult(
+                query_id=task_store.query_id,
+                dataset_id=task_store.dataset_id,
+                task_id=task.task_id,
+                status="FAILED",
+                error=f"Non-numeric or missing values for operands: '{left_id}'={val_a}, '{right_id}'={val_b}.",
+            )
+
+        # 4. Perform calculation
+        name_a = res_a.metric_name or left_id
+        name_b = res_b.metric_name or right_id
+        calc_res = cls.compute_scalar(val_a, val_b, op, label=task.description or op.title(), name_a=name_a, name_b=name_b)
+
+        if not calc_res.is_finite or calc_res.error:
+            return TaskResult(
+                query_id=task_store.query_id,
+                dataset_id=task_store.dataset_id,
+                task_id=task.task_id,
+                status="FAILED",
+                error=calc_res.error or "Calculation resulted in non-finite value.",
+            )
+
+        col_name = f"calculated_{op.lower()}"
+        return TaskResult(
+            query_id=task_store.query_id,
+            dataset_id=task_store.dataset_id,
+            task_id=task.task_id,
+            status="SUCCESS",
+            columns=[col_name],
+            rows=[{col_name: calc_res.value}],
+            row_count=1,
+            scalar_value=calc_res.value,
+            formatted_value=calc_res.formatted_value,
+            metric_name=calc_res.label,
+            metadata={
+                "calculation": calc_res.model_dump(),
+                "operator": op,
+                "expression": calc_res.expression,
+                "operands": {left_id: val_a, right_id: val_b},
+            },
+        )
+

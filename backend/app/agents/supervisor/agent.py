@@ -95,25 +95,49 @@ class SupervisorAgent:
                 "agents_used": ["supervisor_agent"],
             }
 
-        # Produce rigorous Query Contract using Gemini
-        from app.agents.supervisor.semantic_planner import semantic_planner
-        contract = semantic_planner.plan_query(
+        # Produce rigorous Query Plan and Contract using Query Decomposer
+        from app.agents.sql.decomposer import query_decomposer
+        plan_obj = query_decomposer.decompose(
             question=question,
             schema=schema,
             dataset_id=dataset_id,
             query_id=query_id,
-            dataset_profile=profile,
+            profile=profile,
         )
 
+        if plan_obj.tasks:
+            contract = plan_obj.tasks[0].to_query_contract(
+                query_id=query_id,
+                dataset_id=dataset_id,
+                original_query=question,
+                is_related_to_dataset=plan_obj.is_related_to_dataset,
+                unrelated_reason=plan_obj.unrelated_reason,
+            )
+        else:
+            from app.schemas.query_contract import QueryContract
+            contract = QueryContract(
+                query_id=query_id,
+                dataset_id=dataset_id,
+                original_query=question,
+                is_related_to_dataset=plan_obj.is_related_to_dataset,
+                unrelated_reason=plan_obj.unrelated_reason,
+                intent="UNRELATED" if not plan_obj.is_related_to_dataset else "DATA_RETRIEVAL",
+                answer_type="UNRELATED" if not plan_obj.is_related_to_dataset else "RECORDS",
+            )
+
         contract_dict = contract.model_dump()
-        intent = contract.intent
+        intent = plan_obj.final_operation if plan_obj.tasks else contract.intent
 
         q_lower = question.lower()
-        # Check if user explicitly asked for a visualization (all 13 chart types)
-        asks_visual = bool(re.search(
-            r"\b(?:visually|visualize|visualise|chart|plot|graph|pie|donut|doughnut|bar|column\s+(?:chart|graph)|clustered|stacked|histogram|scatter|box\s*plot|boxplot|heatmap|heat\s+map|area\s+(?:chart|graph|plot)|line\s+(?:chart|graph|plot))\b",
-            q_lower,
-        ))
+        # Check if user explicitly asked for a visualization (all 13 chart types or plan)
+        asks_visual = (
+            bool(re.search(
+                r"\b(?:visually|visualize|visualise|chart|plot|graph|pie|donut|doughnut|bar|column\s+(?:chart|graph)|clustered|stacked|histogram|scatter|box\s*plot|boxplot|heatmap|heat\s+map|area\s+(?:chart|graph|plot)|line\s+(?:chart|graph|plot)|multi-line|grouped bar)\b",
+                q_lower,
+            ))
+            or bool(plan_obj.requested_visualization)
+            or any(t.requested_visualization for t in plan_obj.tasks)
+        )
         # Non-visual questions: answer cleanly with KPI, table, or text — never force a chart
         is_non_visual_request = bool(re.search(
             r"\b(?:how many (?:rows|columns|records)|number of (?:rows|columns|records)|column names?|list (?:the )?columns|missing values?|null values?|basic stat(?:istic)?s?|summary stat(?:istic)?s?|descriptive stat(?:istic)?s?|first\s+\d+\s+(?:rows|records)|top\s+\d+\s+(?:rows|records)|preview|sample rows?|unique values?)\b",
@@ -145,8 +169,8 @@ class SupervisorAgent:
                 intent = "SUMMARY"
                 contract.intent = "SUMMARY"
 
-        # Determine routing plan based on Query Contract
-        if not contract.is_related_to_dataset or intent == "UNRELATED":
+        # Determine routing plan based on Query Contract and Plan
+        if not plan_obj.is_related_to_dataset or intent == "UNRELATED" or not contract.is_related_to_dataset:
             # Unrelated question: do NOT invoke SQL or Visualization (no fake charts!)
             plan = ["report_agent"]
             intent = "UNRELATED"
@@ -159,7 +183,7 @@ class SupervisorAgent:
                 plan = ["data_analyst_agent", "report_agent"]
         elif contract.should_visualize or contract.requested_visualization:
             plan = ["sql_agent", "visualization_agent", "visualization_validator", "chart_renderer", "report_agent"]
-            if contract.requested_visualization or any(tok in question.lower() for tok in ("visually", "chart", "plot", "graph", "histogram", "scatter")):
+            if contract.requested_visualization or any(tok in question.lower() for tok in ("visually", "chart", "plot", "graph", "histogram", "scatter", "multi-line")):
                 intent = "VISUALIZATION"
         else:
             plan = ["sql_agent", "report_agent"]
@@ -276,6 +300,10 @@ class SupervisorAgent:
         dimension_matches = [(value, column) for value, column in matches if column not in numeric_names]
         dimension = (dimension_matches[0][1] if requested_aggregate and dimension_matches
                      else matches[0][1] if matches else None)
+
+        avenue_column = next((column for column in columns if column.lower() == "avenue"), None)
+        if avenue_column and "avenue" in q:
+            dimension = avenue_column
 
         gender_column = next((column for column in columns if column.lower() == "gender"), None)
         has_male = bool(re.search(r"\bmales?\b", q))

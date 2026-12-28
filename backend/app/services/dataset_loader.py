@@ -36,13 +36,13 @@ def detect_csv_encoding_and_delimiter(
     - Header vs row field count match
     - Parser validation
     """
-    sample_bytes = content[:100000]
     decoded_text: str | None = None
     detected_encoding: str | None = None
 
     for enc in CANDIDATE_ENCODINGS:
         try:
-            decoded_text = sample_bytes.decode(enc)
+            decoded_full = content.decode(enc)
+            decoded_text = decoded_full[:100000]
             detected_encoding = enc
             break
         except UnicodeDecodeError:
@@ -114,7 +114,7 @@ def detect_csv_encoding_and_delimiter(
             for sep in found_candidates:
                 try:
                     test_df = pd.read_csv(
-                        io.BytesIO(sample_bytes),
+                        io.BytesIO(content[:100000]),
                         sep=sep,
                         encoding=detected_encoding,
                         nrows=10,
@@ -141,10 +141,45 @@ def detect_csv_encoding_and_delimiter(
     return detected_encoding, best_delimiter, delimiter_evaluations
 
 
+def _infer_dayfirst(str_series: pd.Series) -> bool:
+    """Infer whether numeric ambiguous dates (e.g. 01/25/2024 vs 25/01/2024) are day-first."""
+    pattern = re.compile(r"^(\d{1,2})[/\-\.](\d{1,2})[/\-\.](\d{2,4})(?:\s|$|T)")
+    saw_first_gt_12 = False
+    saw_second_gt_12 = False
+    for val in str_series.head(500):
+        m = pattern.match(str(val).strip())
+        if not m:
+            continue
+        p1, p2 = int(m.group(1)), int(m.group(2))
+        if p1 > 12:
+            saw_first_gt_12 = True
+        if p2 > 12:
+            saw_second_gt_12 = True
+        if saw_first_gt_12 and saw_second_gt_12:
+            break
+    if saw_second_gt_12 and not saw_first_gt_12:
+        return False
+    return True
+
+
+def _looks_like_date_string(str_series: pd.Series) -> bool:
+    """Check if sample strings match realistic date or timestamp shapes (avoiding IDs/phones)."""
+    date_patterns = (
+        r"^\d{4}[-/\.]\d{1,2}[-/\.]\d{1,2}(?:[T\s]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$",
+        r"^\d{1,2}[-/\.]\d{1,2}[-/\.]\d{2,4}(?:[T\s]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?$",
+        r"^\d{1,2}[-\s][A-Za-z]{3,9}[-\s,]\s*\d{2,4}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?$",
+        r"^[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{2,4}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?$",
+    )
+    combined = "|".join(f"(?:{p})" for p in date_patterns)
+    sample = str_series.head(200)
+    return bool(sample.str.match(combined).mean() >= 0.8)
+
+
 def infer_and_convert_column_types(df: pd.DataFrame, detected_delimiter: str = ",") -> Tuple[pd.DataFrame, list[str]]:
     """
     Infer and convert column data types on the current DataFrame.
-    Supports integer, float (including European comma-decimals), datetime, boolean, and string.
+    Supports integer, float (including US thousands and European comma-decimals),
+    datetime (ISO-8601, US, EU, named-month), boolean, and string.
     """
     converted_columns: list[str] = []
 
@@ -159,80 +194,123 @@ def infer_and_convert_column_types(df: pd.DataFrame, detected_delimiter: str = "
 
         str_series = non_null_series.astype(str).str.strip()
 
-        # 1. European decimal detection (e.g. "2,55" or "-123,45")
-        # Prevalent when delimiter is ';' or '\t'
-        euro_float_pattern = r"^-?\d+,\d+$"
-        euro_matches = str_series.str.match(euro_float_pattern).mean()
-        
-        if euro_matches >= 0.8:
-            converted = pd.to_numeric(
-                df[col].astype("string").str.replace(",", ".", regex=False),
-                errors="coerce",
+        # 1. US thousands-grouped numeric detection (e.g. "1,234", "$12,345.67")
+        # Check BEFORE European decimal so "1,234" is never misparsed as 1.234!
+        currency_stripped = (
+            str_series.str.replace(r"[$€£¥]", "", regex=True)
+            .str.replace(r"\s+", "", regex=True)
+        )
+        us_thousands_pattern = r"^-?\d{1,3}(?:,\d{3})+(?:\.\d+)?$"
+        euro_non_thousands_pattern = r"^-?\d+,(?:\d{1,2}|\d{4,})$"
+        euro_decimal_pattern = r"^-?\d+,\d+$"
+
+        has_us_thousands = currency_stripped.str.match(us_thousands_pattern).mean() >= 0.8
+        has_euro_non_thousands = currency_stripped.str.match(euro_non_thousands_pattern).mean() >= 0.2
+
+        if has_us_thousands and not has_euro_non_thousands:
+            full_cleaned = (
+                df[col].astype("string").str.strip()
+                .str.replace(r"[$€£¥]", "", regex=True)
+                .str.replace(r"\s+", "", regex=True)
+                .str.replace(",", "", regex=False)
             )
-            if converted.notna().mean() >= 0.8:
+            numeric_converted = pd.to_numeric(full_cleaned, errors="coerce")
+            if numeric_converted.loc[non_null_series.index].notna().mean() >= 0.95:
+                valid_nums = numeric_converted.dropna()
+                if not valid_nums.empty and (valid_nums % 1 == 0).all() and numeric_converted.isna().sum() == 0:
+                    df[col] = numeric_converted.astype("int64")
+                else:
+                    df[col] = numeric_converted
+                converted_columns.append(col)
+                continue
+
+        # 2. European decimal detection (e.g. "2,55", "100,00", "-123,45")
+        euro_matches = currency_stripped.str.match(euro_decimal_pattern).mean()
+        if euro_matches >= 0.8 and (has_euro_non_thousands or (detected_delimiter in (";", "\t") and not has_us_thousands)):
+            full_cleaned = (
+                df[col].astype("string").str.strip()
+                .str.replace(r"[$€£¥]", "", regex=True)
+                .str.replace(r"\s+", "", regex=True)
+                .str.replace(",", ".", regex=False)
+            )
+            converted = pd.to_numeric(full_cleaned, errors="coerce")
+            if converted.loc[non_null_series.index].notna().mean() >= 0.95:
                 df[col] = converted
                 converted_columns.append(col)
                 continue
 
-        # If values contain letters (e.g. cancellation 'C' in InvoiceNo or alphanumeric StockCodes),
-        # do not treat as numeric measures.
-        has_letters = str_series.str.contains(r"[a-zA-Z]").any()
-        if has_letters:
-            # Check for datetime with month names (e.g. "01-Dec-2010")
-            if any(term in col.lower() for term in ("date", "time", "year", "month", "day")):
-                try:
-                    sample_dates = pd.to_datetime(str_series.head(100), errors="coerce", format="mixed", dayfirst=True)
-                    if sample_dates.notna().mean() >= 0.8:
-                        df[col] = pd.to_datetime(df[col], errors="coerce", format="mixed", dayfirst=True)
-                        converted_columns.append(col)
-                        continue
-                except Exception:
-                    pass
-            continue
-
-        # 2. Standard numeric detection (integers or floats with dot decimal)
-        cleaned_numeric_str = (
-            str_series.str.replace(r"[$€£¥]", "", regex=True)
-            .str.replace(r"\s+", "", regex=True)
-        )
-        if cleaned_numeric_str.str.contains(r"^-?\d{1,3}(?:,\d{3})+(?:\.\d+)?$").mean() >= 0.8:
-            cleaned_numeric_str = cleaned_numeric_str.str.replace(",", "", regex=False)
-
-        numeric_converted = pd.to_numeric(cleaned_numeric_str, errors="coerce")
-        if numeric_converted.notna().mean() >= 0.95:
-            valid_nums = numeric_converted.dropna()
-            if not valid_nums.empty and (valid_nums % 1 == 0).all():
-                if numeric_converted.isna().sum() == 0:
-                    df[col] = numeric_converted.astype("int64")
-                else:
-                    df[col] = numeric_converted
-            else:
-                df[col] = numeric_converted
-            converted_columns.append(col)
-            continue
-
-        # 3. Datetime detection
-        has_date_delimiters = str_series.str.contains(r"[\./\-:]").mean() >= 0.8
-        if has_date_delimiters:
+        # 3. Datetime detection (ISO-8601, US/EU numeric dates, named months)
+        # Checked before skipping alphabetic strings so "2024-01-15T10:30:00Z" and "01-Dec-2023"
+        # are detected regardless of column name.
+        if _looks_like_date_string(str_series):
+            dayfirst = _infer_dayfirst(str_series)
             try:
-                # Use format="mixed" for fast, robust multi-format date parsing
-                sample_dates = pd.to_datetime(str_series.head(100), errors="coerce", format="mixed", dayfirst=True)
-                if sample_dates.notna().mean() >= 0.8:
-                    df[col] = pd.to_datetime(df[col], errors="coerce", format="mixed", dayfirst=True)
-                    converted_columns.append(col)
-                    continue
+                sample_dates = pd.to_datetime(str_series.head(100), errors="coerce", format="mixed", dayfirst=dayfirst)
+                valid_sample = sample_dates.dropna()
+                if len(valid_sample) > 0 and sample_dates.notna().mean() >= 0.85:
+                    years_ok = valid_sample.dt.year.between(1900, 2100).all()
+                    if years_ok:
+                        parsed_full = pd.to_datetime(df[col], errors="coerce", format="mixed", dayfirst=dayfirst)
+                        if parsed_full.loc[non_null_series.index].notna().mean() >= 0.95:
+                            df[col] = parsed_full
+                            converted_columns.append(col)
+                            continue
             except Exception:
                 pass
 
-        # 4. Boolean detection
-        lower_vals = str_series.str.lower()
-        bool_map = {"true": True, "false": False, "yes": True, "no": False, "t": True, "f": False}
-        if lower_vals.isin(bool_map.keys()).mean() >= 0.95:
-            df[col] = lower_vals.map(bool_map)
-            converted_columns.append(col)
+        # If values contain letters (e.g. cancellation 'C' in InvoiceNo, alphanumeric IDs, or "Yes"/"No"),
+        # do not coerce to numeric measures.
+        has_letters = str_series.str.contains(r"[a-zA-Z]").any()
+        if has_letters:
             continue
 
+        # 4. Standard numeric detection (integers or floats with dot decimal)
+        numeric_sample = pd.to_numeric(currency_stripped, errors="coerce")
+        if numeric_sample.notna().mean() >= 0.95:
+            full_cleaned = (
+                df[col].astype("string").str.strip()
+                .str.replace(r"[$€£¥]", "", regex=True)
+                .str.replace(r"\s+", "", regex=True)
+            )
+            numeric_converted = pd.to_numeric(full_cleaned, errors="coerce")
+            # Avoid silently discarding valid non-empty strings that failed conversion
+            if numeric_converted.loc[non_null_series.index].notna().all():
+                valid_nums = numeric_converted.dropna()
+                if not valid_nums.empty and (valid_nums % 1 == 0).all() and numeric_converted.isna().sum() == 0:
+                    df[col] = numeric_converted.astype("int64")
+                else:
+                    df[col] = numeric_converted
+                converted_columns.append(col)
+                continue
+
     return df, converted_columns
+
+
+def detect_column_quality_warnings(df: pd.DataFrame) -> list[str]:
+    """Identify columns that remain text/string due to a minority of invalid/mixed values."""
+    warnings: list[str] = []
+    for col in df.columns:
+        if not pd.api.types.is_object_dtype(df[col]) and not pd.api.types.is_string_dtype(df[col]):
+            continue
+        non_null = df[col].dropna()
+        if len(non_null) < 5:
+            continue
+        str_series = non_null.astype(str).str.strip()
+        cleaned = (
+            str_series.str.replace(r"[$€£¥]", "", regex=True)
+            .str.replace(r"\s+", "", regex=True)
+            .str.replace(",", "", regex=False)
+        )
+        numeric_parsed = pd.to_numeric(cleaned, errors="coerce")
+        valid_ratio = float(numeric_parsed.notna().mean())
+        if 0.7 <= valid_ratio < 1.0:
+            bad_examples = str_series[numeric_parsed.isna()].unique()[:3].tolist()
+            bad_count = int(numeric_parsed.isna().sum())
+            warnings.append(
+                f"Column '{col}' appears mostly numeric ({valid_ratio * 100:.1f}%) but has "
+                f"{bad_count} non-numeric value(s) preserved as text (examples: {bad_examples})."
+            )
+    return warnings
 
 
 def _pivot_vertical_records_if_needed(df: pd.DataFrame) -> tuple[pd.DataFrame, bool]:
@@ -336,6 +414,44 @@ def load_dataset(
     filename = filename or "dataset"
     extension = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
 
+    malformed_rows_skipped = 0
+    malformed_line_samples: list[dict[str, Any]] = []
+    warnings: list[str] = []
+
+    def _read_csv_tracking_bad_lines(sep: str, encoding: str) -> tuple[pd.DataFrame, int, list[dict[str, Any]]]:
+        """Read CSV strictly first; if malformed lines exist, count and log them explicitly."""
+        try:
+            parsed_df = pd.read_csv(
+                io.BytesIO(content),
+                sep=sep,
+                encoding=encoding,
+                on_bad_lines="error",
+            )
+            return parsed_df, 0, []
+        except pd.errors.ParserError as pe:
+            logger.warning(f"Malformed CSV rows detected with delimiter '{sep}': {pe}. Recovering with tracking...")
+            skipped_count = 0
+            samples: list[dict[str, Any]] = []
+
+            def _bad_line_handler(bad_line: list[str]) -> None:
+                nonlocal skipped_count
+                skipped_count += 1
+                if len(samples) < 5:
+                    samples.append({
+                        "field_count": len(bad_line),
+                        "preview": [str(x)[:40] for x in bad_line[:6]],
+                    })
+                return None
+
+            parsed_df = pd.read_csv(
+                io.BytesIO(content),
+                sep=sep,
+                encoding=encoding,
+                engine="python",
+                on_bad_lines=_bad_line_handler,
+            )
+            return parsed_df, skipped_count, samples
+
     if extension in (".xlsx", ".xls"):
         try:
             df = pd.read_excel(io.BytesIO(content))
@@ -351,24 +467,37 @@ def load_dataset(
     elif extension == ".csv" or not extension:
         detected_encoding, detected_delimiter, evaluations = detect_csv_encoding_and_delimiter(content)
         
-        # Read the CSV with detected parameters
+        # Read the CSV with detected parameters while tracking malformed lines
         try:
-            df = pd.read_csv(
-                io.BytesIO(content),
+            df, malformed_rows_skipped, malformed_line_samples = _read_csv_tracking_bad_lines(
                 sep=detected_delimiter,
                 encoding=detected_encoding,
-                on_bad_lines="skip",
             )
         except Exception as e:
-            logger.warning(f"C-engine parse failed with {e}; retrying with python engine...")
+            logger.warning(f"CSV parse failed with {e}; retrying with python engine...")
             try:
+                skipped_fallback = 0
+                samples_fallback: list[dict[str, Any]] = []
+
+                def _bad_line_fallback(bad_line: list[str]) -> None:
+                    nonlocal skipped_fallback
+                    skipped_fallback += 1
+                    if len(samples_fallback) < 5:
+                        samples_fallback.append({
+                            "field_count": len(bad_line),
+                            "preview": [str(x)[:40] for x in bad_line[:6]],
+                        })
+                    return None
+
                 df = pd.read_csv(
                     io.BytesIO(content),
                     sep=detected_delimiter,
                     encoding=detected_encoding,
                     engine="python",
-                    on_bad_lines="skip",
+                    on_bad_lines=_bad_line_fallback,
                 )
+                malformed_rows_skipped = skipped_fallback
+                malformed_line_samples = samples_fallback
             except Exception as e2:
                 logger.error(f"Failed to parse CSV file: {e2}")
                 raise HTTPException(
@@ -385,15 +514,15 @@ def load_dataset(
                 if sep in col_name and sep != detected_delimiter:
                     logger.info(f"Retrying single-column parse with delimiter '{sep}'...")
                     try:
-                        retry_df = pd.read_csv(
-                            io.BytesIO(content),
+                        retry_df, retry_skipped, retry_samples = _read_csv_tracking_bad_lines(
                             sep=sep,
                             encoding=detected_encoding,
-                            on_bad_lines="skip",
                         )
                         if len(retry_df.columns) > 1:
                             df = retry_df
                             detected_delimiter = sep
+                            malformed_rows_skipped = retry_skipped
+                            malformed_line_samples = retry_samples
                             break
                     except Exception:
                         continue
@@ -403,6 +532,11 @@ def load_dataset(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Detected 1 column from a file whose header appears to contain multiple fields. Unable to parse table structure.",
                 )
+
+        if malformed_rows_skipped > 0:
+            warnings.append(
+                f"{malformed_rows_skipped} malformed CSV row(s) with inconsistent column counts could not be parsed and were skipped."
+            )
     else:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -430,10 +564,11 @@ def load_dataset(
             "nan": pd.NA,
         })
 
-    # Drop completely blank rows
-    original_rows = len(df)
+    # Drop completely blank rows (track true original count including malformed rows)
+    original_rows = len(df) + malformed_rows_skipped
+    non_malformed_rows = len(df)
     df = df.dropna(how="all")
-    blank_rows_dropped = original_rows - len(df)
+    blank_rows_dropped = non_malformed_rows - len(df)
 
     # Auto-pivot vertical key-value record sheets (e.g. Order ID / Customer / City...) BEFORE dedup
     df, was_pivoted = _pivot_vertical_records_if_needed(df)
@@ -442,6 +577,9 @@ def load_dataset(
 
     # Infer and convert column data types
     df, converted_cols = infer_and_convert_column_types(df, detected_delimiter=detected_delimiter or ",")
+    warnings.extend(detect_column_quality_warnings(df))
+
+    duplicate_rows_detected = int(df.duplicated().sum()) if not df.empty else 0
 
     metadata = {
         "file_type": extension.lstrip("."),
@@ -449,7 +587,11 @@ def load_dataset(
         "detected_delimiter": detected_delimiter,
         "original_rows": original_rows,
         "blank_rows_dropped": blank_rows_dropped,
+        "malformed_rows_skipped": malformed_rows_skipped,
+        "malformed_line_samples": malformed_line_samples,
+        "duplicate_rows_detected": duplicate_rows_detected,
         "converted_columns": converted_cols,
+        "warnings": warnings,
         "evaluations": evaluations,
     }
 
